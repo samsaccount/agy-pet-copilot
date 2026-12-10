@@ -1,25 +1,133 @@
-# tool-agy-pet-copilot
+# Agy Pet Copilot
 
-Windows 透明置顶悬浮桌宠 + Antigravity 下一步提示词优化助手（v0.1.0 样品）。
+> Floating desktop pet & multi-session prompt copilot plugin for **Antigravity** (`v0.2.0`, MIT License).  
+> 一个真正跑在 Windows 桌面的透明置顶 AI 副驾桌宠 + Antigravity 官方插件：实时感知多个并发任务窗口、按更新版本队列缓存下一步提示词、内置 20 条可复用提示词库与实时润色器。
 
-## 核心能力
-- **真透明悬浮置顶**：独立 Windows 透明窗口（可拖拽到桌面任意位置、自动防遮挡，不依赖注入 Antigravity）。
-- **双通道状态感知**：
-  1. 官方 Antigravity 插件 `agy-pet-copilot`（`PreInvocation` / `Stop` Hooks）毫秒级通知；
-  2. 后台增量监听 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` 兜底。
-- **任务完成自动弹优化提示词气泡**：
-  - 本地极速规则引擎生成 3 条结合本轮上下文的下一步建议（零 API 消耗）；
-  - 可选点击 **「✨ GPT 深度建议」** 调用本机 `codex exec` 产出定制提示词。
-- **内置提示词润色器**：把随手输入的一句大白话结构化/深度润色成高质量指令，一键复制回填 Antigravity。
-- **动态交互**：8×6 WebP 序列帧切片 + 跨状态溶解过渡 + 眨眼呼吸 + 6 分区触控 + 拖拽倾斜与落地弹跳 + 四角星粒子。
-  > 说明：当前样品暂用 `antigravity-hakimi-theme` 的雪碧图与音效作为动画模型，后续可直接替换为自研 Gemini 娘角色图组。
+---
+
+## 核心特性
+
+1. **多并发任务隔离 + 防抢焦点**
+   * 自动监听 `PreInvocation` / `Stop` Hooks 与各对话的 `transcript.jsonl`，每个 `conversationId` 独立保存状态、建议和润色草稿，互不串台。
+   * 当你正在某个任务上发消息、点选任务胶囊或在气泡里打字润色时，启动 **15 秒防抢焦点锁**；后台其他任务跑完时只在顶部任务栏亮未读红点与轻提示，绝不强行切走你的画面。
+2. **版本化「按更新弹出」建议缓存队列**
+   * 提示词建议按 `对话 ID + 步骤版本 + 轮次号` 做版本号绑定并持久化到 `data/session_cache.json`（多端口启动自动隔离为 `session_cache_<port>.json`）。
+   * 在多个并发任务间来回切换时，**直接复用队列缓存，零重复查询**；只有当某一个任务真正推进到下一轮或新步骤时，才把那一个任务移出旧缓存并刷新。
+3. **顶部任务胶囊与折叠菜单**
+   * 气泡顶部展示最近并发任务胶囊（默认展示 3 个，第 4 个起自动收入 `▾ +N` 折叠菜单，支持追踪最多 20 个近期任务）。
+4. **内置基础提示词库（6 大场景 · 20 条）**
+   * 气泡内切到 **「📚 提示词库」** 即可按场景筛选/关键词搜索「需求对齐、架构优化、审查排错、学习调研、方案决策、深度复盘」，待填部分用 `【...】` 标明，支持一键填入润色器或复制。
+5. **本地极速 + 可选 GPT/Codex 深度建议与润色**
+   * 默认本地规则引擎零延迟、零额外额度消耗；点击 **「✨ GPT 深度建议」** 或切到 GPT 润色模式，可按需调用本机 `codex exec`（未安装或超时时自动平滑降级为 `local_fallback`）。
+6. **真透明悬浮置顶桌宠**
+   * 独立 PySide6 透明窗口（拖拽、双屏鼠标所在屏幕自动定位、防遮挡、8×6 WebP 序列帧与 6 分区触控反馈）。
+
+---
 
 ## 环境要求
-- Windows 10 / 11
-- Python `>=3.11, <3.14`（实测 `Python 3.12.10`）
-- 依赖见 `requirements.txt`（`PySide6-Essentials`、`Pillow`）
 
-## 启动方式
-- 双击 `start.bat` 无黑框后台启动桌宠
-- 调试启动（带控制台日志）：`start.bat --console --demo-bubble`
-- 查看全部 CLI 参数：`py -3.12 run.py --help`
+- **操作系统**：Windows 10 / 11
+- **Python**：`>=3.11, <3.14`（推荐 `Python 3.12`）
+- **Node.js**：用于运行 Antigravity 生命周期 Hook（`hooks/notify_pet.mjs`）
+- **Python 依赖**：见 [requirements.txt](requirements.txt)（`PySide6-Essentials`、`Pillow`）
+
+---
+
+## 安装与接入 Antigravity 插件
+
+### 方式 A：直接克隆到 Antigravity 插件目录（推荐）
+
+```powershell
+git clone https://github.com/samsaccount/agy-pet-copilot.git "$env:USERPROFILE\.gemini\config\plugins\agy-pet-copilot"
+cd "$env:USERPROFILE\.gemini\config\plugins\agy-pet-copilot"
+.\install.ps1
+```
+
+### 方式 B：克隆到任意目录并自动同步插件
+
+```powershell
+git clone https://github.com/samsaccount/agy-pet-copilot.git
+cd .\agy-pet-copilot
+.\install.ps1
+```
+
+`install.ps1` 会自动完成：
+1. 检测 Python `3.11–3.13` 并创建 `.venv` 安装依赖；
+2. 按需拉取示例雪碧图与音效素材（可加 `-SkipAssets` 跳过）；
+3. 若当前不在 `~/.gemini/config/plugins/agy-pet-copilot`，自动把 `plugin.json`、`hooks.json`、`hooks/notify_pet.mjs`、`skills/agy-pet-copilot/SKILL.md` 和 `assets/logo.svg` 同步到 Antigravity 插件目录（可加 `-SkipPluginSync` 跳过）。
+
+完成后，在 Antigravity 的 Customizations 页面确认启用 **`agy-pet-copilot`**（热加载即时生效）。
+
+---
+
+## 启动桌宠
+
+- **日常使用（无黑框后台悬浮）**：双击根目录 `start.bat`
+- **终端调试（带日志并直接展开气泡）**：
+  ```powershell
+  .\start.bat --console --demo-bubble
+  ```
+- **自定义端口多开**：
+  ```powershell
+  .\start.bat --console --port 19832
+  ```
+- **无窗口快速自检（CI/排查用）**：
+  ```powershell
+  $env:QT_QPA_PLATFORM = "offscreen"
+  .\start.bat --console --smoke-test
+  Remove-Item Env:QT_QPA_PLATFORM
+  ```
+
+---
+
+## 本地 HTTP API（默认 `127.0.0.1:19831`）
+
+可通过环境变量 `AGY_PET_PORT` 或启动参数 `--port` 覆盖端口：
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /health` | 存活探测与当前快照 |
+| `GET /api/state` | 获取当前焦点任务的上下文与建议 |
+| `GET /api/sessions` | 获取所有并发任务队列（只读，不触发生成） |
+| `POST /api/hook-event` | 接收 Antigravity `PreInvocation` / `Stop` Hook 事件 |
+| `POST /api/select-session` | 切换当前焦点对话并加 15s 防抢焦点锁 |
+| `POST /api/suggest` | 获取或刷新指定任务的下一步建议（`local` / `codex`） |
+| `POST /api/optimize` | 润色一段输入提示词（`local` / `codex`） |
+| `GET /api/prompts?scene=...&q=...` | 按场景和关键词检索内置 20 条提示词库 |
+| `POST /api/show` | 唤起或聚焦桌面气泡 |
+
+---
+
+## 插件目录结构
+
+```text
+agy-pet-copilot/
+├── plugin.json                      # Antigravity 插件清单
+├── hooks.json                       # PreInvocation / Stop 生命周期 Hook
+├── hooks/notify_pet.mjs             # 轻量 fail-open Hook 转发脚本
+├── skills/agy-pet-copilot/SKILL.md  # Antigravity Agent Skill 说明
+├── assets/logo.svg                  # 插件矢量图标
+├── app/                             # PySide6 桌宠、状态队列、Watcher 与 HTTP 服务
+├── tests/test_core.py               # 核心单测与集成测试
+├── install.ps1                      # Windows 一键初始化与插件同步脚本
+├── fetch_hakimi_assets.ps1          # 按需拉取第三方示例动画与音效脚本
+├── start.bat                        # Windows 启动入口
+└── .github/workflows/ci.yml         # Windows CI 自动校验与测试
+```
+
+---
+
+## 运行测试
+
+```powershell
+$env:QT_QPA_PLATFORM = "offscreen"
+python -m unittest discover -s tests -v
+node --check hooks/notify_pet.mjs
+```
+
+---
+
+## 第三方素材声明与开源协议
+
+- **代码协议**：本项目自身代码、插件配置与内置提示词库结构基于 [MIT License](LICENSE) 开源。
+- **动画与音效素材声明**：本项目仓库**不包含**第三方角色动画与音频二进制文件。示例素材引用自上游开源项目 [`hillarybeasley8876-dot/antigravity-hakimi-theme`](https://github.com/hillarybeasley8876-dot/antigravity-hakimi-theme)，仅在用户主动运行 `install.ps1` 或 `fetch_hakimi_assets.ps1` 时于本地按需拉取；你也可以随时将遵循相同 `manifest.json` 结构的自定义角色包放入 `assets/` 并用 `--assets-dir` 指定加载。

@@ -1,0 +1,21 @@
+{
+  "name": "agy-pet-copilot",
+  "displayName": "Agy Pet Copilot",
+  "version": "0.2.0",
+  "description": "Floating desktop pet and prompt copilot for Antigravity: multi-session task isolation, versioned pop-on-update suggestion cache queue, built-in prompt library, and live prompt optimizer.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "samsaccount",
+    "url": "https://github.com/samsaccount"
+  },
+  "homepage": "https://github.com/samsaccount/agy-pet-copilot",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/samsaccount/agy-pet-copilot.git"
+  },
+  "suggestedPrompts": [
+    "Check my Agy Pet Copilot status and list all active concurrent tasks",
+    "Use the desktop pet prompt optimizer to refine my next instruction",
+    "Show how to install or launch the Agy Pet Copilot desktop companion"
+  ]
+}

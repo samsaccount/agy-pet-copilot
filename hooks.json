@@ -1,0 +1,18 @@
+{
+  "agy-pet-copilot-sync": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/notify_pet.mjs",
+        "timeout": 3
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/notify_pet.mjs",
+        "timeout": 3
+      }
+    ]
+  }
+}

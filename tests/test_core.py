@@ -20,7 +20,7 @@ if VENV_SITE.exists() and str(VENV_SITE) not in sys.path:
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.config import DEFAULT_ASSETS_DIR, PetPrefs  # noqa: E402
+from app.config import APP_VERSION, DEFAULT_ASSETS_DIR, PetPrefs  # noqa: E402
 from app.local_server import PetStateHub, create_http_server  # noqa: E402
 from app.prompt_engine import (  # noqa: E402
     PromptSuggestion,
@@ -90,8 +90,8 @@ class TestCorePipeline(unittest.TestCase):
                 health = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
 
-            # 2. Invoke the Antigravity hook script against running server
-            hook_script = Path.home() / ".gemini" / "config" / "plugins" / "agy-pet-copilot" / "hooks" / "notify_pet.mjs"
+            # 2. Invoke the bundled Antigravity hook script against running server
+            hook_script = PROJECT_ROOT / "hooks" / "notify_pet.mjs"
             self.assertTrue(hook_script.exists(), f"Missing hook script: {hook_script}")
             env = dict(os.environ, AGY_PET_PORT=str(port))
             payload = json.dumps(
@@ -164,8 +164,15 @@ class TestCorePipeline(unittest.TestCase):
 
     def test_sprite_sheet_slicer_real_asset(self) -> None:
         sheet = DEFAULT_ASSETS_DIR / "sheets" / "idle_0.webp"
-        self.assertTrue(sheet.exists(), f"Missing hakimi sprite asset: {sheet}")
-        frames = slice_webp_sheet(sheet, cols=8, rows=6, target_size=(300, 200))
+        if sheet.exists():
+            frames = slice_webp_sheet(sheet, cols=8, rows=6, target_size=(300, 200))
+        else:
+            from PIL import Image
+
+            with tempfile.TemporaryDirectory() as td:
+                synth = Path(td) / "synthetic_8x6.webp"
+                Image.new("RGBA", (480, 240), (120, 90, 220, 255)).save(synth, format="WEBP")
+                frames = slice_webp_sheet(synth, cols=8, rows=6, target_size=(300, 200))
         self.assertEqual(len(frames), 48)
         self.assertEqual((frames[0].width(), frames[0].height()), (300, 200))
 
@@ -559,6 +566,39 @@ class TestCorePipeline(unittest.TestCase):
             sprites.shutdown()
             server.shutdown()
             server.server_close()
+
+    def test_plugin_manifest_and_bundle_integrity(self) -> None:
+        manifest_path = PROJECT_ROOT / "plugin.json"
+        self.assertTrue(manifest_path.exists(), "Missing plugin.json at repo root")
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        allowed_keys = {
+            "name",
+            "displayName",
+            "version",
+            "description",
+            "logo",
+            "author",
+            "homepage",
+            "repository",
+            "suggestedPrompts",
+            "disabled",
+        }
+        self.assertTrue(set(data.keys()).issubset(allowed_keys), f"Unexpected keys: {set(data.keys()) - allowed_keys}")
+        self.assertEqual(data["name"], "agy-pet-copilot")
+        self.assertEqual(data["version"], APP_VERSION)
+        self.assertEqual(len(data["suggestedPrompts"]), 3)
+        self.assertTrue((PROJECT_ROOT / data["logo"]).exists(), "Missing logo asset")
+
+        hooks_cfg = json.loads((PROJECT_ROOT / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("agy-pet-copilot-sync", hooks_cfg)
+        hook_script = PROJECT_ROOT / "hooks" / "notify_pet.mjs"
+        self.assertTrue(hook_script.exists())
+        proc = subprocess.run(["node", "--check", str(hook_script)], capture_output=True, text=True, timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        skill_md = (PROJECT_ROOT / "skills" / "agy-pet-copilot" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(skill_md.startswith("---"))
+        self.assertIn("name: agy-pet-copilot", skill_md)
 
 
 if __name__ == "__main__":
