@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-tray", action="store_true", help="Disable system tray icon")
     parser.add_argument("--demo-bubble", action="store_true", help="Show suggestion bubble immediately on launch")
     parser.add_argument("--muted", action="store_true", help="Start muted without WAV sound effects")
+    parser.add_argument("--console", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--smoke-test",
         action="store_true",
@@ -83,6 +84,19 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
 
+    try:
+        return _run_app(args)
+    except Exception:
+        import traceback
+        from app.config import DEFAULT_DATA_DIR
+
+        DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = DEFAULT_DATA_DIR / "startup.log"
+        log_path.write_text(traceback.format_exc(), encoding="utf-8")
+        raise
+
+
+def _run_app(args: argparse.Namespace) -> int:
     if not args.smoke_test and _try_wake_existing_instance(args.port):
         print(f"Existing pet instance on {DEFAULT_HOST}:{args.port} activated.")
         return 0

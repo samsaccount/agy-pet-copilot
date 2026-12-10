@@ -12,6 +12,7 @@ from PySide6.QtCore import QPoint, QPointF, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QCursor,
     QGuiApplication,
     QIcon,
     QPainter,
@@ -184,13 +185,16 @@ class PetWindow(QWidget):
         self.setFixedSize(w, self.prefs.size_px)
 
     def _restore_or_dock_position(self) -> None:
-        screen = QGuiApplication.primaryScreen()
-        avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
         if self.prefs.pos_x is not None and self.prefs.pos_y is not None:
+            saved_pt = QPoint(self.prefs.pos_x + self.width() // 2, self.prefs.pos_y + self.height() // 2)
+            screen = QGuiApplication.screenAt(saved_pt) or QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
             x = max(avail.left() - 40, min(avail.right() - self.width() + 40, self.prefs.pos_x))
             y = max(avail.top() - 20, min(avail.bottom() - self.height() + 20, self.prefs.pos_y))
             self.move(x, y)
         else:
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
             self.move(avail.right() - self.width() - 28, avail.bottom() - self.height() - 36)
 
     def _dock_bottom_right(self) -> None:
