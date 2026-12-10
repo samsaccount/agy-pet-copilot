@@ -18,7 +18,7 @@ from app.prompt_engine import (
     optimize_prompt_codex,
     optimize_prompt_local,
 )
-from app.transcript_watcher import TaskContext, parse_transcript_context
+from app.transcript_watcher import TaskContext, clean_user_input, parse_transcript_context
 from pathlib import Path
 
 
@@ -66,7 +66,7 @@ class PetStateHub:
         hook_name = str(payload.get("hookEventName") or payload.get("event") or "").strip()
         transcript_raw = str(payload.get("transcriptPath") or "").strip()
         conv_id = str(payload.get("conversationId") or "").strip()
-        last_input = str(payload.get("lastUserInput") or "").strip()
+        last_input = clean_user_input(str(payload.get("lastUserInput") or ""))
         term_reason = str(payload.get("terminationReason") or "").strip()
 
         ctx = TaskContext(

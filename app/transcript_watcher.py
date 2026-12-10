@@ -68,6 +68,22 @@ def _read_tail_entries(file_path: Path, max_bytes: int = 32768) -> list[dict]:
         return []
 
 
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_WRAPPER_TAG_RE = re.compile(r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE)>.*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE)>", re.DOTALL)
+
+
+def clean_user_input(raw: str) -> str:
+    """Strip Antigravity XML envelope tags (<USER_REQUEST>, <ADDITIONAL_METADATA>, etc.)."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = _USER_REQ_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    cleaned = _WRAPPER_TAG_RE.sub("", text).strip()
+    return cleaned
+
+
 def _extract_text(value: object) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -127,7 +143,7 @@ def parse_transcript_context(
         content = _extract_text(entry.get("content") or entry.get("text") or "")
 
         if etype == "USER_INPUT" and content:
-            ctx.last_user_input = content[:600]
+            ctx.last_user_input = clean_user_input(content)[:600]
         elif etype == "PLANNER_RESPONSE":
             tcalls = entry.get("tool_calls")
             if isinstance(tcalls, list):

@@ -32,7 +32,11 @@ class TestCorePipeline(unittest.TestCase):
             tp = Path(td) / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
             tp.parent.mkdir(parents=True, exist_ok=True)
             lines = [
-                {"step_index": 1, "type": "USER_INPUT", "content": "帮我重构登录表单界面"},
+                {
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\n帮我重构登录表单界面\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-11T03:00:00+08:00.\n</ADDITIONAL_METADATA>",
+                },
                 {
                     "step_index": 2,
                     "type": "PLANNER_RESPONSE",
@@ -48,6 +52,7 @@ class TestCorePipeline(unittest.TestCase):
             self.assertTrue(active)
             self.assertIn("PLANNER_RESPONSE", step_key)
             self.assertEqual(ctx.conversation_id, "conv-1")
+            self.assertEqual(ctx.last_user_input, "帮我重构登录表单界面")
             self.assertEqual(ctx.work_state, "success")
             self.assertIn("edit_file", ctx.recent_tools)
             self.assertTrue(any("LoginView.vue" in f for f in ctx.touched_files))
