@@ -2,6 +2,13 @@
 
 All notable changes to **Agy Pet Copilot** are documented in this file.
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Zero-Click Silent Auto-Start with Antigravity**: Added plugin MCP server (`mcp_config.json`, `mcp/server.mjs`), `SessionStart` hook (`hooks.json`, `hooks/notify_pet.mjs`), and pure Node zero-console spawner (`hooks/pet_launcher.mjs`) that launches `pythonw.exe run.py` with `windowsHide: true` and `stdio: "ignore"` — completely eliminating manual `start.bat` clicks and Windows `cmd` console flashes.
+- **MCP Companion Tools**: Exposed `show_pet_bubble` and `get_pet_sessions` via the plugin's stdio MCP server.
+- **Smart Auto-Start Guard & Silent Manual Launcher**: Added `🚀 随 Antigravity 自动启动` toggle in the pet context menu (`PetPrefs.auto_start`), same-session manual exit suppression (`data/autostart_state.json`), and `start_silent.vbs` for zero-console standalone launch.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

@@ -1,17 +1,24 @@
 {
   "agy-pet-copilot-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/notify_pet.mjs",
+        "timeout": 5
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",
         "command": "node ./hooks/notify_pet.mjs",
-        "timeout": 3
+        "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
         "command": "node ./hooks/notify_pet.mjs",
-        "timeout": 3
+        "timeout": 5
       }
     ]
   }

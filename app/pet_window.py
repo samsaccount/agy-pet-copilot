@@ -22,7 +22,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from app.bubble_widget import BubblePopup
-from app.config import DEFAULT_PREFS_PATH, PetPrefs
+from app.config import DEFAULT_PREFS_PATH, PetPrefs, record_manual_exit
 from app.local_server import PetStateHub
 from app.prompt_engine import PromptSuggestion
 from app.sprite_engine import SpriteEngine, WORK_STATE_CLIPS, ZONE_REACTIONS
@@ -500,6 +500,11 @@ class PetWindow(QWidget):
         mute_act.triggered.connect(self._toggle_mute)
         menu.addAction(mute_act)
 
+        autostart_act = QAction("🚀 随 Antigravity 自动启动", menu, checkable=True)
+        autostart_act.setChecked(self.prefs.auto_start)
+        autostart_act.triggered.connect(self._toggle_auto_start)
+        menu.addAction(autostart_act)
+
         menu.addAction("📍 贴回右下角", self._dock_bottom_right)
         menu.addSeparator()
         menu.addAction("🚪 退出桌宠", self._quit_app)
@@ -524,7 +529,12 @@ class PetWindow(QWidget):
         self.sprites.muted = checked
         self.prefs.save(DEFAULT_PREFS_PATH)
 
+    def _toggle_auto_start(self, checked: bool) -> None:
+        self.prefs.auto_start = checked
+        self.prefs.save(DEFAULT_PREFS_PATH)
+
     def _quit_app(self) -> None:
+        record_manual_exit(getattr(self.hub, "last_ls_addr", ""))
         self.shutdown()
         QApplication.quit()
 

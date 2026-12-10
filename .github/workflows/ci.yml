@@ -22,11 +22,13 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Validate plugin manifests & hook syntax
+      - name: Validate plugin manifests & hook/MCP syntax
         shell: pwsh
         run: |
-          python -c "import json; json.load(open('plugin.json', encoding='utf-8')); json.load(open('hooks.json', encoding='utf-8')); print('Manifests valid')"
+          python -c "import json; json.load(open('plugin.json', encoding='utf-8')); json.load(open('hooks.json', encoding='utf-8')); json.load(open('mcp_config.json', encoding='utf-8')); print('Manifests valid')"
+          node --check hooks/pet_launcher.mjs
           node --check hooks/notify_pet.mjs
+          node --check mcp/server.mjs
 
       - name: Install Python dependencies
         run: |

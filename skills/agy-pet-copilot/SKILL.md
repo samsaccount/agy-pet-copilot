@@ -45,15 +45,18 @@ Invoke-RestMethod -Method Post "$base/api/optimize" `
 
 ## Installation & Launch (Windows Companion)
 
-If `GET /health` fails (connection refused), the Windows floating pet is not running yet:
+If `GET /health` fails (connection refused), you can either call the MCP tool `show_pet_bubble` (which starts it silently and opens the bubble) or set up auto-start:
 
 1. From the plugin directory (`~/.gemini/config/plugins/agy-pet-copilot` or a cloned repo), run one-time setup:
    ```powershell
    .\install.ps1
    ```
-   This sets up `.venv`, optionally fetches sample sprite/audio assets via `fetch_hakimi_assets.ps1`, and syncs the Antigravity hook + skill bundle if run from another folder.
-2. Start the pet:
-   - Silent floating desktop mode: double-click `start.bat`
+   This sets up `.venv`, optionally fetches sample sprite/audio assets via `fetch_hakimi_assets.ps1`, syncs the Antigravity hook + MCP + skill bundle, and writes gitignored `runtime.json`.
+2. **Automatic silent launch with Antigravity**: Once enabled, Antigravity's plugin MCP server (`mcp/server.mjs`) and `SessionStart`/`PreInvocation`/`Stop` hooks automatically spawn `pythonw.exe run.py` cleanly in the background with **zero cmd window**.
+   - Right-click the pet -> **「🚀 随 Antigravity 自动启动」** toggles this behavior (`prefs.json`).
+   - Manually choosing **「🚪 退出桌宠」** suppresses auto-respawn for that same Antigravity session until Antigravity restarts (or `show_pet_bubble` / manual launch is invoked).
+3. **Manual launch**:
+   - Silent floating desktop mode (no black window): double-click `start_silent.vbs`
    - Console diagnostic mode: `start.bat --console --demo-bubble`
    - Self-check without GUI window: `$env:QT_QPA_PLATFORM="offscreen"; cmd /c "start.bat --console --smoke-test"`
 

@@ -151,7 +151,7 @@ class TestCorePipeline(unittest.TestCase):
             server.server_close()
 
         # 4. Hook script fails open cleanly when pet server is offline
-        env_down = dict(os.environ, AGY_PET_PORT="19999")
+        env_down = dict(os.environ, AGY_PET_PORT="19999", AGY_PET_AUTOSTART="0")
         proc_down = subprocess.run(
             ["node", str(hook_script)],
             input=b'{"hookEventName":"PreInvocation","invocationNum":0}',
@@ -591,14 +591,127 @@ class TestCorePipeline(unittest.TestCase):
 
         hooks_cfg = json.loads((PROJECT_ROOT / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("agy-pet-copilot-sync", hooks_cfg)
-        hook_script = PROJECT_ROOT / "hooks" / "notify_pet.mjs"
-        self.assertTrue(hook_script.exists())
-        proc = subprocess.run(["node", "--check", str(hook_script)], capture_output=True, text=True, timeout=5)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        sync_hooks = hooks_cfg["agy-pet-copilot-sync"]
+        for event_name in ("SessionStart", "PreInvocation", "Stop"):
+            self.assertIn(event_name, sync_hooks, f"Missing hook event: {event_name}")
+
+        mcp_cfg = json.loads((PROJECT_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertIn("mcpServers", mcp_cfg)
+        self.assertIn("agy-pet-copilot", mcp_cfg["mcpServers"])
+
+        for rel_js in ("hooks/notify_pet.mjs", "hooks/pet_launcher.mjs", "mcp/server.mjs"):
+            js_path = PROJECT_ROOT / rel_js
+            self.assertTrue(js_path.exists(), f"Missing JS file: {rel_js}")
+            proc = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(proc.returncode, 0, f"{rel_js}: {proc.stderr}")
 
         skill_md = (PROJECT_ROOT / "skills" / "agy-pet-copilot" / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(skill_md.startswith("---"))
         self.assertIn("name: agy-pet-copilot", skill_md)
+
+    def test_autostart_launcher_rules_and_mcp_stdio(self) -> None:
+        launcher_url = (PROJECT_ROOT / "hooks" / "pet_launcher.mjs").as_uri()
+        with tempfile.TemporaryDirectory() as td:
+            app_root = Path(td)
+            data_dir = app_root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            (app_root / "run.py").write_text("# stub\n", encoding="utf-8")
+            fake_pyw = app_root / "pythonw.exe"
+            fake_pyw.write_text("", encoding="utf-8")
+            (app_root / "runtime.json").write_text(
+                json.dumps({"appRoot": str(app_root), "pythonwExe": str(fake_pyw)}),
+                encoding="utf-8",
+            )
+
+            script = (
+                f"import {{ shouldAutoStart, resolvePetRuntime }} from {json.dumps(launcher_url)};\n"
+                "import fs from 'node:fs';\n"
+                "import path from 'node:path';\n"
+                f"const appRoot = {json.dumps(str(app_root))};\n"
+                "const rt = resolvePetRuntime(appRoot);\n"
+                "if (!rt || !rt.pythonwExe) throw new Error('resolvePetRuntime failed');\n"
+                "const r0 = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
+                "fs.writeFileSync(path.join(appRoot, 'data', 'prefs.json'), JSON.stringify({ auto_start: false }));\n"
+                "const rPref = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
+                "fs.writeFileSync(path.join(appRoot, 'data', 'prefs.json'), JSON.stringify({ auto_start: true }));\n"
+                "fs.writeFileSync(path.join(appRoot, 'data', 'autostart_state.json'), JSON.stringify({\n"
+                "  manualExit: true, manualExitAt: 90000, manualExitLsAddr: '127.0.0.1:1001', lastSpawnAt: 10000\n"
+                "}));\n"
+                "const rSame = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
+                "const rNewSession = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:2002', nowMs: 100000 });\n"
+                "fs.writeFileSync(path.join(appRoot, 'data', 'autostart_state.json'), JSON.stringify({\n"
+                "  manualExit: false, lastSpawnAt: 98000\n"
+                "}));\n"
+                "const rDebounce = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:2002', nowMs: 100000 });\n"
+                "console.log(JSON.stringify({ r0, rPref, rSame, rNewSession, rDebounce }));\n"
+            )
+            env = {k: v for k, v in os.environ.items() if k != "AGY_PET_AUTOSTART"}
+            proc = subprocess.run(
+                ["node", "--input-type=module", "-e", script],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=8,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            res = json.loads(proc.stdout.strip())
+            self.assertEqual(res["r0"]["reason"], "ok")
+            self.assertEqual(res["rPref"]["reason"], "pref_disabled")
+            self.assertEqual(res["rSame"]["reason"], "manual_exit_same_session")
+            self.assertEqual(res["rNewSession"]["reason"], "ok")
+            self.assertEqual(res["rDebounce"]["reason"], "debounced")
+
+        # Verify stdio MCP server against a live HTTP server
+        hub = PetStateHub()
+        hub.handle_hook_payload(
+            {
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "conversationId": "conv-mcp-test",
+                "lastUserInput": "验证 MCP 自动启动",
+            }
+        )
+        server = create_http_server(hub, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            mcp_script = PROJECT_ROOT / "mcp" / "server.mjs"
+            req_lines = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "get_pet_sessions", "arguments": {}},
+                        }
+                    ),
+                ]
+            ) + "\n"
+            env_mcp = dict(os.environ, AGY_PET_PORT=str(port), AGY_PET_AUTOSTART="0", PLUGIN_ROOT=str(PROJECT_ROOT))
+            proc = subprocess.run(
+                ["node", str(mcp_script)],
+                input=req_lines.encode("utf-8"),
+                capture_output=True,
+                env=env_mcp,
+                timeout=8,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="ignore"))
+            out_lines = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+            by_id = {item["id"]: item for item in out_lines}
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agy-pet-copilot")
+            tool_names = [tool["name"] for tool in by_id[2]["result"]["tools"]]
+            self.assertEqual(tool_names, ["show_pet_bubble", "get_pet_sessions"])
+            payload = json.loads(by_id[3]["result"]["content"][0]["text"])
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["activeConversationId"], "conv-mcp-test")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

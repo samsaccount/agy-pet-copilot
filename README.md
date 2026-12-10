@@ -1,7 +1,7 @@
 # Agy Pet Copilot
 
-> Floating desktop pet & multi-session prompt copilot plugin for **Antigravity** (`v0.2.0`, MIT License).  
-> 一个真正跑在 Windows 桌面的透明置顶 AI 副驾桌宠 + Antigravity 官方插件：实时感知多个并发任务窗口、按更新版本队列缓存下一步提示词、内置 20 条可复用提示词库与实时润色器。
+> Floating desktop pet & multi-session prompt copilot plugin for **Antigravity** (`v0.3.0`, MIT License).  
+> 一个随 Antigravity 自动无感启动（零 `cmd` 黑框）的 Windows 透明置顶 AI 副驾桌宠 + Antigravity 官方插件：实时感知多个并发任务窗口、按更新版本队列缓存下一步提示词、内置 20 条可复用提示词库与实时润色器。
 
 ---
 
@@ -60,23 +60,14 @@ cd .\agy-pet-copilot
 
 ---
 
-## 启动桌宠
+## 零黑框伴随 Antigravity 自动启动
 
-- **日常使用（无黑框后台悬浮）**：双击根目录 `start.bat`
-- **终端调试（带日志并直接展开气泡）**：
-  ```powershell
-  .\start.bat --console --demo-bubble
-  ```
-- **自定义端口多开**：
-  ```powershell
-  .\start.bat --console --port 19832
-  ```
-- **无窗口快速自检（CI/排查用）**：
-  ```powershell
-  $env:QT_QPA_PLATFORM = "offscreen"
-  .\start.bat --console --smoke-test
-  Remove-Item Env:QT_QPA_PLATFORM
-  ```
+装好一次后，**以后打开 Antigravity 桌宠会自动静默拉起，再也不用手动双击 `start.bat`，也不会闪出黑色控制台窗口**：
+
+- **双通道伴随启动**：Antigravity 加载插件时会自动拉起内置 MCP 服务（`mcp/server.mjs`），并在 `SessionStart` / `PreInvocation` / `Stop` 时触发 Hook（`hooks/notify_pet.mjs`）；两者都会通过纯 Node 启动器（`hooks/pet_launcher.mjs`）直接以无窗口模式拉起 `pythonw.exe run.py`，**完全不经过 `cmd.exe` 或批处理黑框**。
+- **可控可退出**：右键桌宠可随时开关 **「🚀 随 Antigravity 自动启动」**；当你手动点击 **「🚪 退出桌宠」** 后，当前这次 Antigravity 会话内不会强行反复拉起，直到你重启 Antigravity 或手动呼出。
+- **内置 MCP 工具**：在对话中也可通过 MCP 工具 `show_pet_bubble` / `get_pet_sessions` 直接唤醒桌宠或查看并发任务队列。
+- **手动静默兜底**：双击根目录 **`start_silent.vbs`** 同样零黑框启动；需要排错日志时再用 `.\start.bat --console --demo-bubble`。
 
 ---
 
@@ -103,15 +94,20 @@ cd .\agy-pet-copilot
 ```text
 agy-pet-copilot/
 ├── plugin.json                      # Antigravity 插件清单
-├── hooks.json                       # PreInvocation / Stop 生命周期 Hook
-├── hooks/notify_pet.mjs             # 轻量 fail-open Hook 转发脚本
+├── hooks.json                       # SessionStart / PreInvocation / Stop Hook
+├── mcp_config.json                  # Antigravity MCP 服务配置（随宿主自动拉起）
+├── hooks/
+│   ├── notify_pet.mjs               # 轻量 fail-open Hook 转发 + 自动拉起
+│   └── pet_launcher.mjs             # 零黑框 pythonw.exe 直接拉起与防抖控制
+├── mcp/server.mjs                   # 轻量 stdio MCP 服务（show_pet_bubble / get_pet_sessions）
 ├── skills/agy-pet-copilot/SKILL.md  # Antigravity Agent Skill 说明
 ├── assets/logo.svg                  # 插件矢量图标
 ├── app/                             # PySide6 桌宠、状态队列、Watcher 与 HTTP 服务
 ├── tests/test_core.py               # 核心单测与集成测试
-├── install.ps1                      # Windows 一键初始化与插件同步脚本
+├── install.ps1                      # Windows 一键初始化、runtime.json 与插件同步
 ├── fetch_hakimi_assets.ps1          # 按需拉取第三方示例动画与音效脚本
-├── start.bat                        # Windows 启动入口
+├── start_silent.vbs                 # 手动无黑框静默启动脚本
+├── start.bat                        # 带控制台调试 / 冒烟测试入口
 └── .github/workflows/ci.yml         # Windows CI 自动校验与测试
 ```
 

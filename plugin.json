@@ -1,8 +1,8 @@
 {
   "name": "agy-pet-copilot",
   "displayName": "Agy Pet Copilot",
-  "version": "0.2.0",
-  "description": "Floating desktop pet and prompt copilot for Antigravity: multi-session task isolation, versioned pop-on-update suggestion cache queue, built-in prompt library, and live prompt optimizer.",
+  "version": "0.3.0",
+  "description": "Auto-starting transparent desktop pet and prompt copilot for Antigravity: silent launch with Antigravity, multi-session isolation, pop-on-update suggestion cache queue, built-in prompt library, and live prompt optimizer.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "samsaccount",

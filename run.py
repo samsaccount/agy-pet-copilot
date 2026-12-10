@@ -28,6 +28,7 @@ from app.config import (
     DEFAULT_PORT,
     DEFAULT_PREFS_PATH,
     PetPrefs,
+    clear_manual_exit,
 )
 from app.local_server import PetStateHub, create_http_server
 from app.pet_window import PetWindow
@@ -108,6 +109,9 @@ def _run_app(args: argparse.Namespace) -> int:
         prefs.size_px = max(160, min(380, args.size))
     if args.muted:
         prefs.muted = True
+
+    if not args.smoke_test:
+        clear_manual_exit(os.environ.get("AGY_PET_LS_ADDR", ""))
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)

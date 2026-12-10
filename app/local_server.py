@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +47,7 @@ class PetStateHub:
         self.watcher: TranscriptWatcher | None = None
         self.on_state_snapshot: Callable[[dict, bool], None] | None = None
         self.on_show_request: Callable[[], None] | None = None
+        self.last_ls_addr: str = os.environ.get("AGY_PET_LS_ADDR", "").strip()
 
     def attach_watcher(self, watcher: TranscriptWatcher) -> None:
         self.watcher = watcher
@@ -73,7 +75,13 @@ class PetStateHub:
         self._notify_snapshot(res)
 
     def handle_hook_payload(self, payload: dict) -> dict:
+        ls_addr = str(payload.get("lsAddress") or "").strip()
+        if ls_addr:
+            self.last_ls_addr = ls_addr
+
         hook_name = str(payload.get("hookEventName") or payload.get("event") or "").strip()
+        if hook_name == "SessionStart":
+            return {"accepted": True, "event": "SessionStart"}
         transcript_raw = str(payload.get("transcriptPath") or "").strip()
         explicit_conv_id = str(payload.get("conversationId") or "").strip()
         inferred_conv_id = infer_conv_id(Path(transcript_raw)) if transcript_raw else ""

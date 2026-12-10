@@ -79,30 +79,44 @@ if ($SkipAssets) {
     }
 }
 
+$BasePythonw = Join-Path (Split-Path -Parent $BasePython) "pythonw.exe"
+if (-not (Test-Path $BasePythonw)) { $BasePythonw = $BasePython }
+
 $PluginDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-pet-copilot"
 if ($SkipPluginSync) {
     Write-Host "[4/4] Skipping Antigravity plugin sync (-SkipPluginSync)."
 } else {
     $ResolvedPlugin = if (Test-Path $PluginDir) { (Resolve-Path $PluginDir).Path } else { [System.IO.Path]::GetFullPath($PluginDir) }
+    $HooksDest = Join-Path $PluginDir "hooks"
+    $McpDest = Join-Path $PluginDir "mcp"
+    $SkillDest = Join-Path $PluginDir "skills\agy-pet-copilot"
+    $AssetsDest = Join-Path $PluginDir "assets"
+
     if ($RepoRoot.TrimEnd('\') -ieq $ResolvedPlugin.TrimEnd('\')) {
-        Write-Host "[4/4] Repo is already inside $PluginDir; Antigravity plugin files are in place."
+        Write-Host "[4/4] Repo is already inside $PluginDir; writing local runtime.json..."
     } else {
         Write-Host "[4/4] Syncing Antigravity plugin bundle -> $PluginDir"
-        $HooksDest = Join-Path $PluginDir "hooks"
-        $SkillDest = Join-Path $PluginDir "skills\agy-pet-copilot"
-        $AssetsDest = Join-Path $PluginDir "assets"
-        New-Item -ItemType Directory -Force -Path $PluginDir, $HooksDest, $SkillDest, $AssetsDest | Out-Null
+        New-Item -ItemType Directory -Force -Path $PluginDir, $HooksDest, $McpDest, $SkillDest, $AssetsDest | Out-Null
 
         Copy-Item (Join-Path $RepoRoot "plugin.json") (Join-Path $PluginDir "plugin.json") -Force
         Copy-Item (Join-Path $RepoRoot "hooks.json") (Join-Path $PluginDir "hooks.json") -Force
+        Copy-Item (Join-Path $RepoRoot "mcp_config.json") (Join-Path $PluginDir "mcp_config.json") -Force
         Copy-Item (Join-Path $RepoRoot "hooks\notify_pet.mjs") (Join-Path $HooksDest "notify_pet.mjs") -Force
+        Copy-Item (Join-Path $RepoRoot "hooks\pet_launcher.mjs") (Join-Path $HooksDest "pet_launcher.mjs") -Force
+        Copy-Item (Join-Path $RepoRoot "mcp\server.mjs") (Join-Path $McpDest "server.mjs") -Force
         Copy-Item (Join-Path $RepoRoot "skills\agy-pet-copilot\SKILL.md") (Join-Path $SkillDest "SKILL.md") -Force
         Copy-Item (Join-Path $RepoRoot "assets\logo.svg") (Join-Path $AssetsDest "logo.svg") -Force
-        Write-Host "      Plugin synced cleanly (runtime data/ and .venv/ kept isolated in repo)."
     }
+
+    $RuntimeJson = @{
+        appRoot    = $RepoRoot
+        pythonwExe = $BasePythonw
+    } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText((Join-Path $PluginDir "runtime.json"), $RuntimeJson, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "      Plugin bundle & runtime.json synced cleanly (data/ and .venv/ kept isolated)."
 }
 
 Write-Host ""
 Write-Host "Setup complete!"
-Write-Host "  - Double-click start.bat (or run: .\start.bat --console --demo-bubble) to launch the floating pet."
-Write-Host "  - Open Antigravity Customizations to confirm 'agy-pet-copilot' is enabled."
+Write-Host "  - Open or reload Antigravity and the pet will auto-start silently alongside it (no cmd flash)."
+Write-Host "  - Optional silent manual launch: double-click start_silent.vbs (or run start.bat --console for debug logs)."
