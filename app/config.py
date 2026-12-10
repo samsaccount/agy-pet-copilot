@@ -9,9 +9,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 APP_NAME = "tool-agy-pet-copilot"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("AGY_PET_PORT", "19831"))
+VALID_AI_BACKENDS = ("gemini", "codex", "local")
+_env_backend = os.environ.get("AGY_PET_AI_BACKEND", "gemini").strip().lower()
+DEFAULT_AI_BACKEND = _env_backend if _env_backend in VALID_AI_BACKENDS else "gemini"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ASSETS_DIR = PROJECT_ROOT / "assets" / "hakimi"
@@ -32,6 +35,7 @@ class PetPrefs:
     pos_y: int | None = None
     auto_pop_bubble: bool = True
     auto_start: bool = True
+    ai_backend: str = DEFAULT_AI_BACKEND
 
     @classmethod
     def load(cls, path: Path = DEFAULT_PREFS_PATH) -> "PetPrefs":
@@ -41,6 +45,8 @@ class PetPrefs:
             data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return cls()
+            raw_backend = str(data.get("ai_backend") or DEFAULT_AI_BACKEND).strip().lower()
+            ai_backend = raw_backend if raw_backend in VALID_AI_BACKENDS else DEFAULT_AI_BACKEND
             return cls(
                 size_px=max(160, min(380, int(data.get("size_px", 240)))),
                 muted=bool(data.get("muted", False)),
@@ -49,6 +55,7 @@ class PetPrefs:
                 pos_y=int(data["pos_y"]) if isinstance(data.get("pos_y"), (int, float)) else None,
                 auto_pop_bubble=bool(data.get("auto_pop_bubble", True)),
                 auto_start=bool(data.get("auto_start", True)),
+                ai_backend=ai_backend,
             )
         except Exception:
             return cls()

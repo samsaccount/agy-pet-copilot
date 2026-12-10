@@ -119,7 +119,7 @@ def _run_app(args: argparse.Namespace) -> int:
     cache_path = None if args.smoke_test else (
         DEFAULT_CACHE_PATH if args.port == DEFAULT_PORT else DEFAULT_DATA_DIR / f"session_cache_{args.port}.json"
     )
-    hub = PetStateHub(cache_path=cache_path)
+    hub = PetStateHub(cache_path=cache_path, ai_backend=prefs.ai_backend)
     sprites = SpriteEngine(args.assets_dir, muted=prefs.muted)
     pet = PetWindow(
         hub=hub,

@@ -13,6 +13,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from unittest import mock
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 VENV_SITE = PROJECT_ROOT / ".venv" / "Lib" / "site-packages"
 if VENV_SITE.exists() and str(VENV_SITE) not in sys.path:
@@ -24,10 +26,14 @@ from app.config import APP_VERSION, DEFAULT_ASSETS_DIR, PetPrefs  # noqa: E402
 from app.local_server import PetStateHub, create_http_server  # noqa: E402
 from app.prompt_engine import (  # noqa: E402
     PromptSuggestion,
+    _build_gemini_account_env,
+    _parse_gemini_json_output,
     filter_builtin_prompts,
+    generate_ai_suggestions_with_status,
     generate_local_suggestions,
     list_prompt_scenes,
     load_builtin_prompts,
+    optimize_prompt_ai,
     optimize_prompt_local,
 )
 from app.session_store import SessionQueueManager  # noqa: E402
@@ -712,6 +718,90 @@ class TestCorePipeline(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_gemini_cli_default_and_account_quota_env(self) -> None:
+        raw_env = {
+            "GEMINI_API_KEY": "secret-key",
+            "GOOGLE_API_KEY": "secret-google",
+            "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sa.json",
+            "PATH": "C:\\Windows",
+        }
+        acc_env = _build_gemini_account_env(raw_env)
+        for blocked in (
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ):
+            self.assertNotIn(blocked, acc_env)
+        self.assertEqual(acc_env["PATH"], "C:\\Windows")
+
+        opt_in = _build_gemini_account_env({**raw_env, "AGY_PET_GEMINI_USE_API_KEY": "1"})
+        self.assertEqual(opt_in["GEMINI_API_KEY"], "secret-key")
+
+        self.assertEqual(_parse_gemini_json_output('{"response": "ok", "error": null}'), "ok")
+        with self.assertRaises(RuntimeError):
+            _parse_gemini_json_output('{"response": "", "error": "quota exceeded"}')
+
+        ctx = TaskContext(conversation_id="conv-gem", last_user_input="优化启动逻辑", touched_files=["run.py"])
+        gemini_json = json.dumps(
+            {
+                "summary": "Gemini 完成分析",
+                "suggestions": [
+                    {"title": "补单测", "tag": "测试", "prompt": "补充边界测试"},
+                    {"title": "跑冒烟", "tag": "验证", "prompt": "运行离屏冒烟"},
+                    {"title": "更新文档", "tag": "文档", "prompt": "同步更新 README"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        with mock.patch("app.prompt_engine._run_gemini_prompt", return_value=gemini_json):
+            summary, items, src = generate_ai_suggestions_with_status(ctx, backend="gemini")
+            self.assertEqual(src, "gemini")
+            self.assertEqual(summary, "Gemini 完成分析")
+            self.assertEqual(len(items), 3)
+
+        with mock.patch("app.prompt_engine._run_gemini_prompt", return_value="请优先补齐并发测试。"):
+            self.assertEqual(optimize_prompt_ai("帮我补测试", ctx, backend="gemini"), "请优先补齐并发测试。")
+
+        with (
+            mock.patch("app.prompt_engine._run_gemini_prompt", side_effect=RuntimeError("not logged in")),
+            mock.patch("app.prompt_engine._find_codex_cmd", return_value="codex.cmd"),
+            mock.patch("app.prompt_engine._run_codex_prompt", return_value=gemini_json),
+        ):
+            _, _, src_codex = generate_ai_suggestions_with_status(ctx, backend="gemini")
+            self.assertEqual(src_codex, "codex")
+
+        with (
+            mock.patch("app.prompt_engine._run_gemini_prompt", side_effect=RuntimeError("not logged in")),
+            mock.patch("app.prompt_engine._find_codex_cmd", return_value=None),
+        ):
+            _, items_fb, src_fb = generate_ai_suggestions_with_status(ctx, backend="gemini")
+            self.assertEqual(src_fb, "local_fallback")
+            self.assertEqual(len(items_fb), 3)
+
+        # Verify SessionQueueManager caches "gemini" and reuses for mode="ai" without re-calling
+        store = SessionQueueManager(cache_path=None)
+        store.on_task_event(
+            next_state="success",
+            ctx=TaskContext(conversation_id="conv-q", last_user_input="测试缓存", step_version="v1"),
+            is_fresh_completion=True,
+            source="watcher",
+        )
+        ai_calls = 0
+
+        def fake_gemini_gen(_ctx: TaskContext):
+            nonlocal ai_calls
+            ai_calls += 1
+            return "Gemini 账号建议", [PromptSuggestion("标题", "Gemini", "提示词")], "gemini"
+
+        _, _, s1, hit1, found1, _ = store.get_or_compute_suggestions("conv-q", mode="ai", codex_fn=fake_gemini_gen)
+        _, _, s2, hit2, found2, _ = store.get_or_compute_suggestions("conv-q", mode="ai", codex_fn=fake_gemini_gen)
+        self.assertTrue(found1 and found2)
+        self.assertEqual((s1, hit1), ("gemini", False))
+        self.assertEqual((s2, hit2), ("gemini", True))
+        self.assertEqual(ai_calls, 1)
 
 
 if __name__ == "__main__":

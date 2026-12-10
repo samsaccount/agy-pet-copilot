@@ -130,6 +130,7 @@ class BubblePopup(QWidget):
         self._opt_inflight_seq: int | None = None
         self._suppress_activity = False
         self._codex_inflight_convs: set[str] = set()
+        self._ai_backend: str = "gemini"
         self._last_pet_rect: QRect | None = None
 
         outer = QVBoxLayout(self)
@@ -209,7 +210,7 @@ class BubblePopup(QWidget):
             lambda: self.refresh_suggestions.emit("local", self._active_conv_id, True)
         )
 
-        self.refresh_codex_btn = QPushButton("✨ GPT 深度建议")
+        self.refresh_codex_btn = QPushButton("✨ Gemini 深度建议")
         self.refresh_codex_btn.setObjectName("primaryBtn")
         self.refresh_codex_btn.clicked.connect(self._on_codex_suggest)
 
@@ -242,9 +243,9 @@ class BubblePopup(QWidget):
         self.opt_local_btn.setObjectName("actionBtn")
         self.opt_local_btn.clicked.connect(lambda: self._trigger_optimize("local"))
 
-        self.opt_codex_btn = QPushButton("✨ GPT 深度润色")
+        self.opt_codex_btn = QPushButton("✨ Gemini 深度润色")
         self.opt_codex_btn.setObjectName("primaryBtn")
-        self.opt_codex_btn.clicked.connect(lambda: self._trigger_optimize("codex"))
+        self.opt_codex_btn.clicked.connect(lambda: self._trigger_optimize("ai"))
 
         o_btns.addWidget(self.opt_local_btn)
         o_btns.addWidget(self.opt_codex_btn, 1)
@@ -553,6 +554,8 @@ class BubblePopup(QWidget):
             self._suppress_activity = False
 
     def apply_state_snapshot(self, snap: dict) -> None:
+        if snap.get("aiBackend"):
+            self.set_ai_backend(str(snap["aiBackend"]))
         next_conv_id = str(snap.get("activeConversationId") or "")
         self._active_conv_id = next_conv_id
         self._sync_optimizer_session(next_conv_id)
@@ -564,10 +567,12 @@ class BubblePopup(QWidget):
         src_mode = str(snap.get("suggestionSource") or "local")
         cache_reused = bool(snap.get("cacheReused", snap.get("cacheHit")))
         has_cache = bool(snap.get("hasCache"))
-        if src_mode == "codex":
-            badge = "GPT 深度缓存"
+        if src_mode == "gemini":
+            badge = "Gemini 账号缓存"
+        elif src_mode == "codex":
+            badge = "Codex 深度缓存"
         elif src_mode == "local_fallback":
-            badge = "降级本地建议 · 可点 GPT 重试"
+            badge = "降级本地建议 · 可点重试"
         elif src_mode == "pending":
             badge = "执行中 · 完成后入队缓存"
         elif cache_reused:
@@ -644,22 +649,52 @@ class BubblePopup(QWidget):
             self.sessions_bar_layout.addWidget(more_btn)
         self.sessions_bar_layout.addStretch(1)
 
+    def _ai_name(self) -> str:
+        if self._ai_backend == "codex":
+            return "Codex"
+        if self._ai_backend == "local":
+            return "本地规则"
+        return "Gemini"
+
+    def set_ai_backend(self, backend: str) -> None:
+        normalized = (backend or "gemini").strip().lower()
+        if normalized not in {"gemini", "codex", "local"}:
+            normalized = "gemini"
+        self._ai_backend = normalized
+        self._sync_codex_suggest_button()
+        if self._opt_inflight_seq is None:
+            self.opt_codex_btn.setText(self._optimize_btn_label(False))
+
+    def _suggest_btn_label(self, in_flight: bool) -> str:
+        name = self._ai_name()
+        if self._ai_backend == "local":
+            return "刷新中…" if in_flight else "⚡ 深度刷新本地建议"
+        return f"{name} 思考中…" if in_flight else f"✨ {name} 深度建议"
+
+    def _optimize_btn_label(self, in_flight: bool) -> str:
+        name = self._ai_name()
+        if self._ai_backend == "local":
+            return "结构化中…" if in_flight else "⚡ 深度结构化"
+        return f"{name} 润色中…" if in_flight else f"✨ {name} 深度润色"
+
     def _sync_codex_suggest_button(self) -> None:
         in_flight = self._active_conv_id in self._codex_inflight_convs
         self.refresh_codex_btn.setEnabled(not in_flight)
-        self.refresh_codex_btn.setText("GPT 思考中…" if in_flight else "✨ GPT 深度建议")
+        self.refresh_codex_btn.setText(self._suggest_btn_label(in_flight))
 
     def mark_codex_suggest_finished(self, conv_id: str, res: dict) -> None:
         self._codex_inflight_convs.discard(conv_id)
         self._sync_codex_suggest_button()
+        src = str(res.get("source") or "")
+        src_name = "Codex" if src == "codex" else ("Gemini" if src == "gemini" else self._ai_name())
         if res.get("stale"):
-            self.status_lbl.setText("⚠ 任务已更新，原 GPT 深度请求已自动作废")
-        elif res.get("source") == "local_fallback":
-            self.status_lbl.setText("⚠ Codex 暂不可用，已降级为本地建议（可再点重试）")
+            self.status_lbl.setText(f"⚠ 任务已更新，原 {src_name} 深度请求已自动作废")
+        elif src == "local_fallback":
+            self.status_lbl.setText("⚠ 未检测到已登录 Gemini/Codex CLI，已降级本地建议（可运行 gemini 登录账号）")
         elif res.get("cacheReused"):
-            self.status_lbl.setText("✦ 命中 GPT 深度缓存（任务未更新，未重复询问）")
+            self.status_lbl.setText(f"✦ 命中 {src_name} 深度缓存（任务未更新，未重复询问）")
         else:
-            self.status_lbl.setText("✦ 已生成并缓存 GPT 深度建议")
+            self.status_lbl.setText(f"✦ 已生成并缓存 {src_name} 深度建议")
 
     def set_suggestions(self, summary: str, suggestions: list[PromptSuggestion]) -> None:
         self.summary_lbl.setText(f"✦ {summary}")
@@ -688,7 +723,7 @@ class BubblePopup(QWidget):
         if self._opt_inflight_seq is None or req_seq == self._opt_inflight_seq:
             self._opt_inflight_seq = None
             self.opt_codex_btn.setEnabled(True)
-            self.opt_codex_btn.setText("✨ GPT 深度润色")
+            self.opt_codex_btn.setText(self._optimize_btn_label(False))
 
         if target_conv == self._current_opt_conv_id and (req_seq == 0 or req_seq == self._opt_req_seq):
             self.opt_output.setPlainText(text)
@@ -715,8 +750,13 @@ class BubblePopup(QWidget):
     def _on_codex_suggest(self) -> None:
         self._codex_inflight_convs.add(self._active_conv_id)
         self._sync_codex_suggest_button()
-        self.status_lbl.setText("正在检查缓存 / 调用本机 Codex CLI 生成深度建议…")
-        self.refresh_suggestions.emit("codex", self._active_conv_id, False)
+        if self._ai_backend == "local":
+            self.status_lbl.setText("正在使用本地规则生成下一步建议…")
+        elif self._ai_backend == "codex":
+            self.status_lbl.setText("正在检查缓存 / 调用本机 Codex CLI 生成深度建议…")
+        else:
+            self.status_lbl.setText("正在检查缓存 / 调用 Gemini CLI（账号额度）生成深度建议…")
+        self.refresh_suggestions.emit("ai", self._active_conv_id, False)
 
     def _trigger_optimize(self, mode: str) -> None:
         raw = self.raw_input.toPlainText().strip()
@@ -726,11 +766,16 @@ class BubblePopup(QWidget):
         self._opt_req_seq += 1
         req_seq = self._opt_req_seq
         self._opt_drafts[self._current_opt_conv_id] = (raw, self.opt_output.toPlainText())
-        if mode == "codex":
+        if mode in {"ai", "gemini", "codex"}:
             self._opt_inflight_seq = req_seq
             self.opt_codex_btn.setEnabled(False)
-            self.opt_codex_btn.setText("GPT 润色中…")
-            self.status_lbl.setText("正在调用本机 Codex CLI 润色提示词…")
+            self.opt_codex_btn.setText(self._optimize_btn_label(True))
+            if self._ai_backend == "codex" or mode == "codex":
+                self.status_lbl.setText("正在调用本机 Codex CLI 润色提示词…")
+            elif self._ai_backend == "local":
+                self.status_lbl.setText("正在使用本地规则润色提示词…")
+            else:
+                self.status_lbl.setText("正在调用 Gemini CLI（账号额度）润色提示词…")
         self.optimize_prompt.emit(raw, mode, self._current_opt_conv_id, req_seq)
 
     def _copy_optimized_output(self) -> None:

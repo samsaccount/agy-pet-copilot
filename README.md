@@ -1,7 +1,7 @@
 # Agy Pet Copilot
 
-> Floating desktop pet & multi-session prompt copilot plugin for **Antigravity** (`v0.3.0`, MIT License).  
-> 一个随 Antigravity 自动无感启动（零 `cmd` 黑框）的 Windows 透明置顶 AI 副驾桌宠 + Antigravity 官方插件：实时感知多个并发任务窗口、按更新版本队列缓存下一步提示词、内置 20 条可复用提示词库与实时润色器。
+> Floating desktop pet & multi-session prompt copilot plugin for **Antigravity** (`v0.4.0`, MIT License).  
+> 一个随 Antigravity 自动无感启动（零 `cmd` 黑框）的 Windows 透明置顶 AI 副驾桌宠 + Antigravity 官方插件：默认调用 **Gemini CLI（已登录 Google 账号额度）** 生成下一步深度建议与润色提示词，支持多并发任务隔离、按更新弹出缓存队列与 20 条内置提示词库。
 
 ---
 
@@ -17,8 +17,9 @@
    * 气泡顶部展示最近并发任务胶囊（默认展示 3 个，第 4 个起自动收入 `▾ +N` 折叠菜单，支持追踪最多 20 个近期任务）。
 4. **内置基础提示词库（6 大场景 · 20 条）**
    * 气泡内切到 **「📚 提示词库」** 即可按场景筛选/关键词搜索「需求对齐、架构优化、审查排错、学习调研、方案决策、深度复盘」，待填部分用 `【...】` 标明，支持一键填入润色器或复制。
-5. **本地极速 + 可选 GPT/Codex 深度建议与润色**
-   * 默认本地规则引擎零延迟、零额外额度消耗；点击 **「✨ GPT 深度建议」** 或切到 GPT 润色模式，可按需调用本机 `codex exec`（未安装或超时时自动平滑降级为 `local_fallback`）。
+5. **默认接入 Gemini CLI 账号额度 + 平滑兜底**
+   * 任务完成时的建议生成默认走本地极速规则引擎（零延迟）；点击 **「✨ Gemini 深度建议」** 或 **「✨ Gemini 深度润色」** 时，默认通过无交互 `gemini -p ... -o json` 调用本机 **Gemini CLI**，并自动屏蔽 `GEMINI_API_KEY` / `GOOGLE_API_KEY` 等 API Key 环境变量，**严格消耗你已登录的 Google 账号额度，避免意外产生 API 账单**（右键菜单 `🤖 默认 AI 引擎` 也可切换为 `Codex CLI` 或 `仅本地规则`）。
+   * 若本机尚未安装或未登录 Gemini CLI，会自动尝试备选 `codex` CLI，最终平滑降级到本地规则（`local_fallback`），任何情况下都不卡顿报错。
 6. **真透明悬浮置顶桌宠**
    * 独立 PySide6 透明窗口（拖拽、双屏鼠标所在屏幕自动定位、防遮挡、8×6 WebP 序列帧与 6 分区触控反馈）。
 
@@ -28,7 +29,12 @@
 
 - **操作系统**：Windows 10 / 11
 - **Python**：`>=3.11, <3.14`（推荐 `Python 3.12`）
-- **Node.js**：用于运行 Antigravity 生命周期 Hook（`hooks/notify_pet.mjs`）
+- **Node.js**：用于运行 Antigravity 生命周期 Hook（`hooks/notify_pet.mjs`）与内置 MCP 服务（`mcp/server.mjs`）
+- **可选 AI 引擎（推荐 Gemini CLI）**：
+  ```powershell
+  npm install -g @google/gemini-cli
+  gemini   # 首次运行选择 "Login with Google" 即可使用个人 Google 账号额度
+  ```
 - **Python 依赖**：见 [requirements.txt](requirements.txt)（`PySide6-Essentials`、`Pillow`）
 
 ---
@@ -82,8 +88,8 @@ cd .\agy-pet-copilot
 | `GET /api/sessions` | 获取所有并发任务队列（只读，不触发生成） |
 | `POST /api/hook-event` | 接收 Antigravity `PreInvocation` / `Stop` Hook 事件 |
 | `POST /api/select-session` | 切换当前焦点对话并加 15s 防抢焦点锁 |
-| `POST /api/suggest` | 获取或刷新指定任务的下一步建议（`local` / `codex`） |
-| `POST /api/optimize` | 润色一段输入提示词（`local` / `codex`） |
+| `POST /api/suggest` | 获取或刷新指定任务的下一步建议（`local` / `ai` / `gemini` / `codex`） |
+| `POST /api/optimize` | 润色一段输入提示词（`local` / `ai` / `gemini` / `codex`） |
 | `GET /api/prompts?scene=...&q=...` | 按场景和关键词检索内置 20 条提示词库 |
 | `POST /api/show` | 唤起或聚焦桌面气泡 |
 

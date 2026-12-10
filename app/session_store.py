@@ -15,7 +15,7 @@ from typing import Callable
 from app.config import DEFAULT_DATA_DIR
 from app.prompt_engine import (
     PromptSuggestion,
-    generate_codex_suggestions_with_status,
+    generate_ai_suggestions_with_status,
     generate_local_suggestions,
 )
 from app.transcript_watcher import TaskContext
@@ -23,6 +23,8 @@ from app.transcript_watcher import TaskContext
 DEFAULT_CACHE_PATH = DEFAULT_DATA_DIR / "session_cache.json"
 ACTIVE_STATES = {"think", "tool", "wait"}
 DONE_STATES = {"success", "error"}
+AI_MODES = {"ai", "gemini", "codex"}
+AI_SUCCESS_SOURCES = {"gemini", "codex"}
 
 
 @dataclass
@@ -51,7 +53,7 @@ class CachedSuggestionEntry:
     turn_id: str
     summary: str
     suggestions: list[PromptSuggestion]
-    source_mode: str = "local"  # "local" | "codex" | "local_fallback"
+    source_mode: str = "local"  # "local" | "gemini" | "codex" | "local_fallback"
     generated_at: float = 0.0
 
 
@@ -481,7 +483,7 @@ class SessionQueueManager:
     ) -> tuple[str, list[PromptSuggestion], str, bool, bool, bool]:
         """Return (summary, suggestions, actual_source, cache_reused, found, stale)."""
         l_fn = local_fn or generate_local_suggestions
-        c_fn = codex_fn or generate_codex_suggestions_with_status
+        c_fn = codex_fn or generate_ai_suggestions_with_status
 
         inflight_key: tuple[str, str, str] | None = None
         leader_entry: _InflightEntry | None = None
@@ -503,16 +505,22 @@ class SessionQueueManager:
             else:
                 eff_ver = self._effective_version_locked(sess, sess.step_version)
                 cached = self.suggestion_cache.get(target_id)
-                if (
+                cache_ok = (
                     not force
                     and cached is not None
                     and cached.step_version == eff_ver
-                    and (mode != "codex" or cached.source_mode == "codex")
-                ):
+                    and (
+                        mode == "local"
+                        or (mode in {"ai", "gemini"} and cached.source_mode in AI_SUCCESS_SOURCES)
+                        or (mode == "codex" and cached.source_mode == "codex")
+                    )
+                )
+                if cache_ok and cached is not None:
                     self.suggestion_cache.move_to_end(target_id)
                     return cached.summary, list(cached.suggestions), cached.source_mode, True, True, False
 
-                inflight_key = (target_id, eff_ver, mode)
+                inflight_mode = "ai" if mode in {"ai", "gemini"} else mode
+                inflight_key = (target_id, eff_ver, inflight_mode)
                 existing_inflight = self._inflight.get(inflight_key)
                 if existing_inflight is None:
                     leader_entry = _InflightEntry(event=threading.Event())
@@ -528,13 +536,13 @@ class SessionQueueManager:
 
         try:
             actual_source = "local"
-            if mode == "codex":
+            if mode in AI_MODES:
                 res = c_fn(ctx_snapshot)
                 if len(res) == 3:
                     summary, suggs, actual_source = res  # type: ignore[misc]
                 else:
                     summary, suggs = res  # type: ignore[misc]
-                    actual_source = "codex"
+                    actual_source = "codex" if mode == "codex" else "gemini"
             else:
                 summary, suggs = l_fn(ctx_snapshot)
 

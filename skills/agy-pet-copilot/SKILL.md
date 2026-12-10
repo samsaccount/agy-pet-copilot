@@ -17,8 +17,8 @@ The desktop pet exposes a localhost-only HTTP server (`AGY_PET_PORT` defaults to
 | `GET /api/state` | Active conversation snapshot & cached suggestions | Includes `activeConversationId`, `sessions`, `suggestions`, `suggestionSource`, `cacheReused`, `hasCache` |
 | `GET /api/sessions` | List all tracked concurrent conversations | Read-only; does **not** trigger suggestion generation |
 | `POST /api/select-session` | Switch active task & acquire 15s anti-focus-steal pin | Body: `{"conversationId": "<id>"}` (`404` if unknown) |
-| `POST /api/suggest` | Fetch cached or generate next-step suggestions | Body: `{"mode": "local"\|"codex", "conversationId": "<id>", "force": false}` (`404` if unknown) |
-| `POST /api/optimize` | Polish a rough prompt using local rules or Codex | Body: `{"text": "...", "mode": "local"\|"codex", "conversationId": "<id>"}` |
+| `POST /api/suggest` | Fetch cached or generate next-step suggestions | Body: `{"mode": "local"\|"ai"\|"gemini"\|"codex", "conversationId": "<id>", "force": false}` (`404` if unknown) |
+| `POST /api/optimize` | Polish a rough prompt using local rules or AI CLI | Body: `{"text": "...", "mode": "local"\|"ai"\|"gemini"\|"codex", "conversationId": "<id>"}` |
 | `GET /api/prompts?scene=<scene>&q=<query>` | Search the built-in 20-prompt library (6 scenes) | `scene=全部` returns all scenes |
 | `POST /api/show` | Bring the desktop pet and bubble into view | Empty JSON body `{}` |
 
@@ -63,5 +63,6 @@ If `GET /health` fails (connection refused), you can either call the MCP tool `s
 ## Troubleshooting
 
 - **Hooks not reaching the pet**: Verify `agy-pet-copilot` is enabled in Antigravity Customizations and `AGY_PET_PORT` matches if you launched `run.py --port <PORT>`.
-- **No `codex` CLI installed**: `mode: "codex"` automatically falls back to local suggestion/optimization rules (`suggestionSource: "local_fallback"`) without breaking the UI.
+- **Default AI backend is Gemini CLI (logged-in Google account quota)**: Set up with `npm install -g @google/gemini-cli` then run `gemini` once and choose **Login with Google**. The pet strips `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_GENAI_USE_VERTEXAI` / `GOOGLE_APPLICATION_CREDENTIALS` by default so Gemini CLI strictly uses your Google account OAuth quota rather than paid API keys. Right-click the pet -> **「🤖 默认 AI 引擎」** to switch between `gemini`, `codex`, and `local`.
+- **No `gemini` or `codex` CLI installed/logged in**: `"ai"` falls back to `codex` (if present) and then local rules (`suggestionSource: "local_fallback"`) without breaking the UI.
 - **Note on GUI desktop isolation**: In headless or sandboxed agent sessions, launching `start.bat` runs in an isolated session rather than the user's interactive desktop; instruct the user to double-click `start.bat` directly when they want the live desktop window.

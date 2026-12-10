@@ -262,6 +262,80 @@ def optimize_prompt_local(raw_text: str, ctx: TaskContext | None = None) -> str:
     )
 
 
+def _find_gemini_cmd() -> str | None:
+    return shutil.which("gemini.cmd") or shutil.which("gemini.ps1") or shutil.which("gemini")
+
+
+def _build_gemini_account_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Prepare env so Gemini CLI strictly uses logged-in Google account OAuth quota by default."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["PYTHONUTF8"] = "1"
+    if env.get("AGY_PET_GEMINI_USE_API_KEY") != "1":
+        for key in (
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ):
+            env.pop(key, None)
+    return env
+
+
+def _parse_gemini_json_output(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        raise RuntimeError("gemini CLI 返回空输出")
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            payload = json.loads(text[start : end + 1])
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                if err:
+                    raise RuntimeError(f"gemini error: {str(err)[:200]}")
+                resp = payload.get("response")
+                if isinstance(resp, str) and resp.strip():
+                    return resp.strip()
+        except json.JSONDecodeError:
+            pass
+    return text
+
+
+def _run_gemini_prompt(prompt: str, timeout_sec: int = 60) -> str:
+    gemini_bin = _find_gemini_cmd()
+    if not gemini_bin:
+        raise RuntimeError("未检测到本机 gemini CLI")
+
+    headless_instruction = "Follow the instructions provided on stdin strictly."
+    if gemini_bin.lower().endswith(".ps1"):
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            f"$input | & gemini -p '{headless_instruction}' -o json",
+        ]
+    else:
+        cmd = [gemini_bin, "-p", headless_instruction, "-o", "json"]
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run(
+        cmd,
+        input=prompt.encode("utf-8"),
+        capture_output=True,
+        timeout=timeout_sec,
+        env=_build_gemini_account_env(),
+        creationflags=creation_flags,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"gemini exit={proc.returncode}: {err[:200]}")
+    out = proc.stdout.decode("utf-8", errors="ignore").strip()
+    return _parse_gemini_json_output(out)
+
+
 def _find_codex_cmd() -> str | None:
     return shutil.which("codex.cmd") or shutil.which("codex.ps1") or shutil.which("codex")
 
@@ -300,11 +374,7 @@ def _run_codex_prompt(prompt: str, timeout_sec: int = 60) -> str:
     return out
 
 
-def generate_codex_suggestions_with_status(
-    ctx: TaskContext | None,
-    timeout_sec: int = 60,
-) -> tuple[str, list[PromptSuggestion], str]:
-    """Ask local Codex CLI for 3 follow-up prompts, returning actual source ('codex'|'local_fallback')."""
+def _build_suggest_meta_prompt(ctx: TaskContext | None) -> str:
     if ctx is None:
         ctx = TaskContext()
     ctx_blob = json.dumps(
@@ -319,7 +389,7 @@ def generate_codex_suggestions_with_status(
         },
         ensure_ascii=False,
     )
-    meta_prompt = (
+    return (
         "Do not run shell commands. You are helping a developer inside Google Antigravity IDE.\n"
         "Based on the conversation context JSON below, return ONLY valid JSON (no markdown fences) with:\n"
         '{"summary": "<one concise Chinese status <=20 chars>", '
@@ -327,30 +397,96 @@ def generate_codex_suggestions_with_status(
         "Provide exactly 3 high-value next prompts tailored to what was just done.\n"
         f"Context:\n{ctx_blob}\n"
     )
-    try:
-        raw = _run_codex_prompt(meta_prompt, timeout_sec=timeout_sec)
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if start >= 0 and end > start:
-            raw = raw[start : end + 1]
-        data = json.loads(raw)
-        summary = str(data.get("summary") or "AI 深度建议就绪").strip()
-        items: list[PromptSuggestion] = []
-        for entry in (data.get("suggestions") or [])[:3]:
-            if isinstance(entry, dict) and entry.get("prompt"):
-                items.append(
-                    PromptSuggestion(
-                        title=str(entry.get("title") or "下一步优化")[:28],
-                        tag=str(entry.get("tag") or "AI")[:6],
-                        prompt=str(entry["prompt"]).strip(),
-                    )
+
+
+def _parse_suggestions_json(
+    raw: str,
+    default_summary: str = "AI 深度建议就绪",
+    default_tag: str = "AI",
+) -> tuple[str, list[PromptSuggestion]]:
+    text = (raw or "").strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        text = text[start : end + 1]
+    data = json.loads(text)
+    summary = str(data.get("summary") or default_summary).strip()
+    items: list[PromptSuggestion] = []
+    for entry in (data.get("suggestions") or [])[:3]:
+        if isinstance(entry, dict) and entry.get("prompt"):
+            items.append(
+                PromptSuggestion(
+                    title=str(entry.get("title") or "下一步优化")[:28],
+                    tag=str(entry.get("tag") or default_tag)[:6],
+                    prompt=str(entry["prompt"]).strip(),
                 )
-        if items:
-            return summary, items, "codex"
+            )
+    if not items:
+        raise ValueError("No valid suggestions in JSON output")
+    return summary, items
+
+
+def generate_gemini_suggestions_with_status(
+    ctx: TaskContext | None,
+    timeout_sec: int = 60,
+) -> tuple[str, list[PromptSuggestion], str]:
+    """Ask local Gemini CLI (account quota) for 3 follow-up prompts."""
+    if ctx is None:
+        ctx = TaskContext()
+    meta_prompt = _build_suggest_meta_prompt(ctx)
+    try:
+        raw = _run_gemini_prompt(meta_prompt, timeout_sec=timeout_sec)
+        summary, items = _parse_suggestions_json(raw, default_summary="Gemini 深度建议就绪", default_tag="Gemini")
+        return summary, items, "gemini"
     except Exception:
         pass
     fb_summary, fb_items = generate_local_suggestions(ctx)
     return fb_summary, fb_items, "local_fallback"
+
+
+def generate_codex_suggestions_with_status(
+    ctx: TaskContext | None,
+    timeout_sec: int = 60,
+) -> tuple[str, list[PromptSuggestion], str]:
+    """Ask local Codex CLI for 3 follow-up prompts, returning actual source ('codex'|'local_fallback')."""
+    if ctx is None:
+        ctx = TaskContext()
+    meta_prompt = _build_suggest_meta_prompt(ctx)
+    try:
+        raw = _run_codex_prompt(meta_prompt, timeout_sec=timeout_sec)
+        summary, items = _parse_suggestions_json(raw, default_summary="AI 深度建议就绪", default_tag="AI")
+        return summary, items, "codex"
+    except Exception:
+        pass
+    fb_summary, fb_items = generate_local_suggestions(ctx)
+    return fb_summary, fb_items, "local_fallback"
+
+
+def generate_ai_suggestions_with_status(
+    ctx: TaskContext | None,
+    backend: str = "gemini",
+    timeout_sec: int = 60,
+) -> tuple[str, list[PromptSuggestion], str]:
+    """Generate deep suggestions using preferred backend (default: Gemini CLI logged-in account)."""
+    if ctx is None:
+        ctx = TaskContext()
+    mode = (backend or "gemini").strip().lower()
+    if mode == "local":
+        s, items = generate_local_suggestions(ctx)
+        return s, items, "local"
+    if mode == "codex":
+        return generate_codex_suggestions_with_status(ctx, timeout_sec=timeout_sec)
+
+    summary, items, src = generate_gemini_suggestions_with_status(ctx, timeout_sec=timeout_sec)
+    if src == "gemini":
+        return summary, items, src
+
+    if os.environ.get("AGY_PET_STRICT_GEMINI") != "1" and _find_codex_cmd():
+        c_summary, c_items, c_src = generate_codex_suggestions_with_status(ctx, timeout_sec=timeout_sec)
+        if c_src == "codex":
+            return c_summary, c_items, c_src
+
+    return summary, items, "local_fallback"
 
 
 def generate_codex_suggestions(
@@ -362,6 +498,34 @@ def generate_codex_suggestions(
     return summary, items
 
 
+def _build_optimize_meta_prompt(cleaned: str, ctx: TaskContext | None) -> str:
+    ctx_hint = ""
+    if ctx and (ctx.last_user_input or ctx.touched_files):
+        ctx_hint = (
+            f"\nRecent task: {ctx.last_user_input[:240]}"
+            f"\nTouched files: {', '.join(ctx.touched_files[:4])}"
+        )
+    return (
+        "Do not run shell commands. Rewrite the user's rough Chinese request into a clear, actionable, "
+        "concise prompt for an AI coding assistant (keep it in Chinese, preserve intent, add clear scope and "
+        "verification expectation without bloating). Reply ONLY with the rewritten prompt text.\n"
+        f"Rough prompt: {cleaned}{ctx_hint}\n"
+    )
+
+
+def optimize_prompt_gemini(
+    raw_text: str,
+    ctx: TaskContext | None = None,
+    timeout_sec: int = 60,
+) -> str:
+    """Use local Gemini CLI (logged-in Google account) to rewrite a rough prompt; raises on failure."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return ""
+    meta_prompt = _build_optimize_meta_prompt(cleaned, ctx)
+    return _run_gemini_prompt(meta_prompt, timeout_sec=timeout_sec)
+
+
 def optimize_prompt_codex(
     raw_text: str,
     ctx: TaskContext | None = None,
@@ -371,19 +535,43 @@ def optimize_prompt_codex(
     cleaned = (raw_text or "").strip()
     if not cleaned:
         return ""
-    ctx_hint = ""
-    if ctx and (ctx.last_user_input or ctx.touched_files):
-        ctx_hint = (
-            f"\nRecent task: {ctx.last_user_input[:240]}"
-            f"\nTouched files: {', '.join(ctx.touched_files[:4])}"
-        )
-    meta_prompt = (
-        "Do not run shell commands. Rewrite the user's rough Chinese request into a clear, actionable, "
-        "concise prompt for an AI coding assistant (keep it in Chinese, preserve intent, add clear scope and "
-        "verification expectation without bloating). Reply ONLY with the rewritten prompt text.\n"
-        f"Rough prompt: {cleaned}{ctx_hint}\n"
-    )
+    meta_prompt = _build_optimize_meta_prompt(cleaned, ctx)
     try:
         return _run_codex_prompt(meta_prompt, timeout_sec=timeout_sec)
     except Exception:
         return optimize_prompt_local(cleaned, ctx)
+
+
+def optimize_prompt_ai(
+    raw_text: str,
+    ctx: TaskContext | None = None,
+    backend: str = "gemini",
+    timeout_sec: int = 60,
+) -> str:
+    """Optimize prompt with preferred backend (default: Gemini CLI logged-in account -> optional codex -> local)."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return ""
+    mode = (backend or "gemini").strip().lower()
+    if mode == "local":
+        return optimize_prompt_local(cleaned, ctx)
+    if mode == "codex":
+        return optimize_prompt_codex(cleaned, ctx, timeout_sec=timeout_sec)
+
+    try:
+        out = optimize_prompt_gemini(cleaned, ctx, timeout_sec=timeout_sec)
+        if out.strip():
+            return out.strip()
+    except Exception:
+        pass
+
+    if os.environ.get("AGY_PET_STRICT_GEMINI") != "1" and _find_codex_cmd():
+        try:
+            meta_prompt = _build_optimize_meta_prompt(cleaned, ctx)
+            out = _run_codex_prompt(meta_prompt, timeout_sec=timeout_sec)
+            if out.strip():
+                return out.strip()
+        except Exception:
+            pass
+
+    return optimize_prompt_local(cleaned, ctx)

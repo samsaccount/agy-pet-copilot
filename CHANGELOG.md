@@ -2,6 +2,13 @@
 
 All notable changes to **Agy Pet Copilot** are documented in this file.
 
+## [0.4.0] - 2026-12-11
+
+### Changed
+- **Default AI Engine Switched to Gemini CLI (Logged-In Account Quota)**: Depth suggestions (`✨ Gemini 深度建议`) and prompt optimization (`✨ Gemini 深度润色`) now default to calling headless `gemini -p ... -o json` while stripping `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_GENAI_USE_VERTEXAI` / `GOOGLE_APPLICATION_CREDENTIALS` by default so it strictly consumes the user's logged-in Google account quota without accidental API billing.
+- **Graceful Multi-Tier Fallback**: Automatically falls back to local `codex` CLI (when installed) and finally local rule engine (`local_fallback`), never blocking or erroring out.
+- **UI & HTTP API Engine Selection**: Added right-click `🤖 默认 AI 引擎` submenu (`gemini` / `codex` / `local`), persisted via `PetPrefs.ai_backend`, and added `"ai"` / `"gemini"` mode support alongside `"codex"` and `"local"` in `/api/suggest`, `/api/optimize`, and `SessionQueueManager`.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

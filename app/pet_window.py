@@ -142,6 +142,7 @@ class PetWindow(QWidget):
 
         # Sibling frosted-glass bubble popup
         self.bubble = BubblePopup(None)
+        self.bubble.set_ai_backend(self.prefs.ai_backend)
         snap = self.hub.get_snapshot()
         self._last_snapshot_seq = int(snap.get("snapshotSeq") or 0)
         self.bubble.apply_state_snapshot(snap)
@@ -505,6 +506,17 @@ class PetWindow(QWidget):
         autostart_act.triggered.connect(self._toggle_auto_start)
         menu.addAction(autostart_act)
 
+        ai_menu = menu.addMenu("🤖 默认 AI 引擎")
+        for label, backend_key in (
+            ("Gemini CLI（已登录账号额度 · 默认）", "gemini"),
+            ("Codex CLI（备选）", "codex"),
+            ("仅本地规则（零外部调用）", "local"),
+        ):
+            act = QAction(label, ai_menu, checkable=True)
+            act.setChecked(self.prefs.ai_backend == backend_key)
+            act.triggered.connect(lambda _chk=False, b=backend_key: self._change_ai_backend(b))
+            ai_menu.addAction(act)
+
         menu.addAction("📍 贴回右下角", self._dock_bottom_right)
         menu.addSeparator()
         menu.addAction("🚪 退出桌宠", self._quit_app)
@@ -532,6 +544,12 @@ class PetWindow(QWidget):
     def _toggle_auto_start(self, checked: bool) -> None:
         self.prefs.auto_start = checked
         self.prefs.save(DEFAULT_PREFS_PATH)
+
+    def _change_ai_backend(self, backend: str) -> None:
+        self.prefs.ai_backend = backend
+        self.prefs.save(DEFAULT_PREFS_PATH)
+        self.hub.ai_backend = backend
+        self.bubble.set_ai_backend(backend)
 
     def _quit_app(self) -> None:
         record_manual_exit(getattr(self.hub, "last_ls_addr", ""))

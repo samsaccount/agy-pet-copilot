@@ -10,14 +10,16 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
-from app.config import APP_NAME, APP_VERSION, DEFAULT_HOST, DEFAULT_PORT
+from app.config import APP_NAME, APP_VERSION, DEFAULT_AI_BACKEND, DEFAULT_HOST, DEFAULT_PORT
 from app.prompt_engine import (
     PromptSuggestion,
     filter_builtin_prompts,
+    generate_ai_suggestions_with_status,
     generate_codex_suggestions_with_status,
     generate_local_suggestions,
     list_prompt_scenes,
     load_builtin_prompts,
+    optimize_prompt_ai,
     optimize_prompt_codex,
     optimize_prompt_local,
 )
@@ -39,9 +41,12 @@ class PetStateHub:
         cache_path: Path | None = None,
         local_generator: Callable[[TaskContext], tuple[str, list[PromptSuggestion]]] | None = None,
         codex_generator: Callable[[TaskContext], tuple[str, list[PromptSuggestion]] | tuple[str, list[PromptSuggestion], str]] | None = None,
+        ai_backend: str = DEFAULT_AI_BACKEND,
     ) -> None:
         self.local_generator = local_generator or generate_local_suggestions
+        self._custom_codex_generator = codex_generator
         self.codex_generator = codex_generator or generate_codex_suggestions_with_status
+        self.ai_backend = (ai_backend or DEFAULT_AI_BACKEND).strip().lower()
         self.store = SessionQueueManager(cache_path=cache_path, local_generator=self.local_generator)
         self.builtin_prompts = load_builtin_prompts()
         self.watcher: TranscriptWatcher | None = None
@@ -61,6 +66,7 @@ class PetStateHub:
             "ok": True,
             "app": APP_NAME,
             "version": APP_VERSION,
+            "aiBackend": self.ai_backend,
             **snap,
         }
 
@@ -163,6 +169,16 @@ class PetStateHub:
             self.on_state_snapshot(enriched, False)
         return enriched
 
+    def _resolve_ai_generator(self, mode: str):
+        if self._custom_codex_generator is not None:
+            return self._custom_codex_generator
+        m = (mode or "ai").strip().lower()
+        if m == "codex":
+            return generate_codex_suggestions_with_status
+        if m == "gemini":
+            return lambda ctx: generate_ai_suggestions_with_status(ctx, backend="gemini")
+        return lambda ctx: generate_ai_suggestions_with_status(ctx, backend=self.ai_backend)
+
     def refresh_suggestions(
         self,
         mode: str = "local",
@@ -174,7 +190,7 @@ class PetStateHub:
             mode=mode,
             force=force,
             local_fn=self.local_generator,
-            codex_fn=self.codex_generator,
+            codex_fn=self._resolve_ai_generator(mode),
         )
         snap = self.get_snapshot()
         target_id = (conv_id or "").strip() or snap.get("activeConversationId", "")
@@ -202,8 +218,13 @@ class PetStateHub:
 
     def optimize_prompt(self, text: str, mode: str = "local", conv_id: str | None = None) -> str:
         ctx = self.store.get_context(conv_id)
-        if mode == "codex":
+        m = (mode or "local").strip().lower()
+        if m == "codex":
             return optimize_prompt_codex(text, ctx)
+        if m == "gemini":
+            return optimize_prompt_ai(text, ctx, backend="gemini")
+        if m == "ai":
+            return optimize_prompt_ai(text, ctx, backend=self.ai_backend)
         return optimize_prompt_local(text, ctx)
 
     def _notify_snapshot(self, res: dict) -> None:
@@ -213,6 +234,7 @@ class PetStateHub:
             "ok": True,
             "app": APP_NAME,
             "version": APP_VERSION,
+            "aiBackend": self.ai_backend,
             **res["snapshot"],
             "eventConvId": res["conv_id"],
             "eventState": res["state"],

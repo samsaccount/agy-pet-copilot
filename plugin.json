@@ -1,8 +1,8 @@
 {
   "name": "agy-pet-copilot",
   "displayName": "Agy Pet Copilot",
-  "version": "0.3.0",
-  "description": "Auto-starting transparent desktop pet and prompt copilot for Antigravity: silent launch with Antigravity, multi-session isolation, pop-on-update suggestion cache queue, built-in prompt library, and live prompt optimizer.",
+  "version": "0.4.0",
+  "description": "Auto-starting transparent desktop pet and prompt copilot for Antigravity: defaults to Gemini CLI logged-in Google account quota, multi-session isolation, pop-on-update suggestion cache queue, built-in prompt library, and live prompt optimizer.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "samsaccount",
