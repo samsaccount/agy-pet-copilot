@@ -68,10 +68,10 @@ def _build_star_icon() -> QIcon:
 class PetWindow(QWidget):
     """Frameless transparent always-on-top floating desktop pet."""
 
-    work_event_signal = Signal(str, str, object, bool)
+    state_snapshot_signal = Signal(object, bool)
     show_request_signal = Signal()
     suggest_ready_signal = Signal(str, object)
-    optimize_ready_signal = Signal(str)
+    optimize_ready_signal = Signal(str, str, int)
 
     def __init__(
         self,
@@ -137,26 +137,28 @@ class PetWindow(QWidget):
         self._particles: list[StarParticle] = []
         self._toast_text = ""
         self._toast_until = 0.0
+        self._last_snapshot_seq = 0
+        self._last_animated_key = ("", "idle", "")
 
         # Sibling frosted-glass bubble popup
         self.bubble = BubblePopup(None)
         snap = self.hub.get_snapshot()
-        self.bubble.set_suggestions(
-            snap["summary"],
-            [PromptSuggestion(**s) for s in snap["suggestions"]],
-        )
+        self._last_snapshot_seq = int(snap.get("snapshotSeq") or 0)
+        self.bubble.apply_state_snapshot(snap)
         self.bubble.set_builtin_prompts(self.hub.builtin_prompts)
         self.bubble.copy_prompt.connect(self._copy_to_clipboard)
         self.bubble.refresh_suggestions.connect(self._on_refresh_suggestions)
         self.bubble.optimize_prompt.connect(self._on_optimize_prompt)
+        self.bubble.select_session.connect(self._on_select_session)
+        self.bubble.user_activity.connect(self.hub.touch_user_activity)
 
         # Wire hub signals safely onto Qt GUI thread
-        self.work_event_signal.connect(self._handle_work_event)
+        self.state_snapshot_signal.connect(self._handle_state_snapshot)
         self.show_request_signal.connect(self._handle_show_request)
         self.suggest_ready_signal.connect(self._on_suggest_ready)
         self.optimize_ready_signal.connect(self.bubble.set_optimized_result)
 
-        self.hub.on_work_event = lambda st, sm, sg, fresh: self.work_event_signal.emit(st, sm, sg, fresh)
+        self.hub.on_state_snapshot = lambda s, auto_pop: self.state_snapshot_signal.emit(s, auto_pop)
         self.hub.on_show_request = lambda: self.show_request_signal.emit()
 
         # System tray
@@ -326,21 +328,40 @@ class PetWindow(QWidget):
         self.raise_()
         self.show_bubble_pop(burst=True)
 
-    def _handle_work_event(
-        self,
-        state: str,
-        summary: str,
-        suggestions: list[PromptSuggestion],
-        is_fresh_completion: bool,
-    ) -> None:
-        self.bubble.set_suggestions(summary, suggestions)
-        if state == "idle":
+    def _handle_state_snapshot(self, snap: dict, should_auto_pop: bool) -> None:
+        seq = int(snap.get("snapshotSeq") or 0)
+        if seq and seq < self._last_snapshot_seq:
+            return
+        if seq:
+            self._last_snapshot_seq = seq
+
+        self.bubble.apply_state_snapshot(snap)
+        active_id = str(snap.get("activeConversationId") or "")
+        event_id = str(snap.get("eventConvId") or active_id)
+        is_fresh = bool(snap.get("isFreshCompletion"))
+        active_state = str(snap.get("state") or "idle")
+        active_ver = str(snap.get("activeStepVersion") or "")
+
+        # Background task completed while user is focused on another task:
+        if event_id != active_id:
+            if is_fresh:
+                self.sprites.play_sound("alert.wav")
+                self._spawn_stars(8)
+                self._show_toast("🟢 有后台任务刚完成（点气泡切换）")
+            return
+
+        anim_key = (active_id, active_state, active_ver)
+        if anim_key == self._last_animated_key and not is_fresh:
+            return
+        self._last_animated_key = anim_key
+
+        if active_state == "idle":
             if self._mode == "workloop":
                 self._reset_to_rest()
             return
         if self._dragging:
             return
-        cfg = WORK_STATE_CLIPS.get(state)
+        cfg = WORK_STATE_CLIPS.get(active_state)
         if not cfg:
             return
         clip_name, is_loop, sound_file = cfg
@@ -352,13 +373,22 @@ class PetWindow(QWidget):
         else:
             self._switch_clip("oneshot", clip_name, duration_ms=5200.0)
             self._reset_timer.start(5200)
-            if state == "success":
+            if active_state == "success":
                 self._spawn_stars(16)
                 self._squash_x, self._squash_y = 1.14, 0.88
-                if is_fresh_completion and self.prefs.auto_pop_bubble:
+                if should_auto_pop and self.prefs.auto_pop_bubble:
                     self.show_bubble_pop(burst=False)
-            elif state == "error" and is_fresh_completion and self.prefs.auto_pop_bubble:
+            elif active_state == "error" and should_auto_pop and self.prefs.auto_pop_bubble:
                 self.show_bubble_pop(burst=False)
+
+    def _on_select_session(self, conv_id: str) -> None:
+        snap = self.hub.select_session(conv_id)
+        self._last_animated_key = (
+            str(snap.get("activeConversationId") or ""),
+            str(snap.get("state") or "idle"),
+            str(snap.get("activeStepVersion") or ""),
+        )
+        self.bubble.set_status_text("✦ 已切换到该任务缓存建议（未重复询问）")
 
     def _copy_to_clipboard(self, text: str) -> None:
         cb = QApplication.clipboard()
@@ -368,21 +398,22 @@ class PetWindow(QWidget):
         self.sprites.play_sound("nya.wav")
         self._show_toast("✓ 已复制提示词")
 
-    def _on_refresh_suggestions(self, mode: str) -> None:
+    def _on_refresh_suggestions(self, mode: str, conv_id: str, force: bool) -> None:
         def worker() -> None:
-            summary, items = self.hub.refresh_suggestions(mode=mode)
-            self.suggest_ready_signal.emit(summary, items)
+            res = self.hub.refresh_suggestions(mode=mode, conv_id=conv_id or None, force=force)
+            self.suggest_ready_signal.emit(conv_id, res)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_suggest_ready(self, summary: str, suggestions: object) -> None:
-        self.bubble.set_suggestions(summary, list(suggestions))  # type: ignore[arg-type]
+    def _on_suggest_ready(self, conv_id: str, res: object) -> None:
+        if isinstance(res, dict):
+            self.bubble.mark_codex_suggest_finished(conv_id, res)
         self._spawn_stars(10)
 
-    def _on_optimize_prompt(self, raw_text: str, mode: str) -> None:
+    def _on_optimize_prompt(self, raw_text: str, mode: str, conv_id: str, req_seq: int) -> None:
         def worker() -> None:
-            result = self.hub.optimize_prompt(raw_text, mode=mode)
-            self.optimize_ready_signal.emit(result)
+            result = self.hub.optimize_prompt(raw_text, mode=mode, conv_id=conv_id or None)
+            self.optimize_ready_signal.emit(result, conv_id, req_seq)
 
         threading.Thread(target=worker, daemon=True).start()
 

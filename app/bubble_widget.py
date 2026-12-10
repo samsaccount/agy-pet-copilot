@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -103,8 +104,10 @@ class BubblePopup(QWidget):
     """Floating dark-glass bubble for prompt suggestions and prompt refinement."""
 
     copy_prompt = Signal(str)
-    refresh_suggestions = Signal(str)  # mode: "local" | "codex"
-    optimize_prompt = Signal(str, str)  # raw_text, mode: "local" | "codex"
+    refresh_suggestions = Signal(str, str, bool)  # mode, conv_id, force
+    optimize_prompt = Signal(str, str, str, int)  # raw_text, mode, conv_id, req_seq
+    select_session = Signal(str)  # conv_id
+    user_activity = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -119,6 +122,14 @@ class BubblePopup(QWidget):
         self._active_scene = "全部"
         self._scene_buttons: dict[str, QPushButton] = {}
         self._lib_cards: list[SuggestionCard] = []
+        self._session_buttons: dict[str, QPushButton] = {}
+        self._active_conv_id: str = ""
+        self._current_opt_conv_id: str = ""
+        self._opt_drafts: dict[str, tuple[str, str]] = {}
+        self._opt_req_seq: int = 0
+        self._opt_inflight_seq: int | None = None
+        self._suppress_activity = False
+        self._codex_inflight_convs: set[str] = set()
         self._last_pet_rect: QRect | None = None
 
         outer = QVBoxLayout(self)
@@ -174,6 +185,13 @@ class BubblePopup(QWidget):
         ps_lay.setContentsMargins(0, 0, 0, 0)
         ps_lay.setSpacing(8)
 
+        self.sessions_bar = QWidget()
+        self.sessions_bar_layout = QHBoxLayout(self.sessions_bar)
+        self.sessions_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self.sessions_bar_layout.setSpacing(5)
+        self.sessions_bar.setVisible(False)
+        ps_lay.addWidget(self.sessions_bar)
+
         self.summary_lbl = QLabel("等待你的下一条指令")
         self.summary_lbl.setObjectName("summaryBadge")
         self.summary_lbl.setWordWrap(True)
@@ -187,7 +205,9 @@ class BubblePopup(QWidget):
         s_foot.setSpacing(6)
         self.refresh_local_btn = QPushButton("刷新建议")
         self.refresh_local_btn.setObjectName("actionBtn")
-        self.refresh_local_btn.clicked.connect(lambda: self.refresh_suggestions.emit("local"))
+        self.refresh_local_btn.clicked.connect(
+            lambda: self.refresh_suggestions.emit("local", self._active_conv_id, True)
+        )
 
         self.refresh_codex_btn = QPushButton("✨ GPT 深度建议")
         self.refresh_codex_btn.setObjectName("primaryBtn")
@@ -213,6 +233,7 @@ class BubblePopup(QWidget):
         self.raw_input.setObjectName("promptEdit")
         self.raw_input.setPlaceholderText("例如：帮我把这个页面的列表加载慢修一下，顺便加个失败重试")
         self.raw_input.setFixedHeight(68)
+        self.raw_input.textChanged.connect(self._on_editor_activity)
         po_lay.addWidget(self.raw_input)
 
         o_btns = QHBoxLayout()
@@ -251,7 +272,7 @@ class BubblePopup(QWidget):
         self.lib_search = QLineEdit()
         self.lib_search.setObjectName("libSearch")
         self.lib_search.setPlaceholderText("🔍 搜索名称、场景、提示词或来源…")
-        self.lib_search.textChanged.connect(lambda _t: self._render_library_cards())
+        self.lib_search.textChanged.connect(self._on_search_changed)
         pl_lay.addWidget(self.lib_search)
 
         self.lib_scenes_grid = QGridLayout()
@@ -360,6 +381,24 @@ class BubblePopup(QWidget):
                 color: #ffffff;
                 font-weight: 600;
             }
+            #sessionPill {
+                background-color: rgba(255, 255, 255, 12);
+                color: #b7c0e3;
+                border: 1px solid rgba(255, 255, 255, 26);
+                border-radius: 7px;
+                padding: 3px 7px;
+                font-size: 11px;
+            }
+            #sessionPill:checked {
+                background-color: rgba(139, 108, 255, 72);
+                border-color: rgba(167, 116, 255, 200);
+                color: #ffffff;
+                font-weight: 600;
+            }
+            #sessionPill[unread="true"] {
+                border-color: rgba(110, 231, 183, 185);
+                color: #c8fce6;
+            }
             #libScroll, #libScrollInner {
                 background-color: transparent;
                 border: none;
@@ -421,11 +460,22 @@ class BubblePopup(QWidget):
             """
         )
 
+    def _on_editor_activity(self) -> None:
+        if not self._suppress_activity:
+            self.user_activity.emit()
+
+    def _on_search_changed(self, _text: str) -> None:
+        if not self._suppress_activity:
+            self.user_activity.emit()
+        self._render_library_cards()
+
     def switch_tab(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
         self.tab_suggest_btn.setChecked(idx == 0)
         self.tab_opt_btn.setChecked(idx == 1)
         self.tab_lib_btn.setChecked(idx == 2)
+        if not self._suppress_activity:
+            self.user_activity.emit()
         self.adjustSize()
         if self.isVisible() and self._last_pet_rect is not None:
             self.position_near_rect(self._last_pet_rect)
@@ -485,6 +535,132 @@ class BubblePopup(QWidget):
         self.copy_prompt.emit(prompt)
         self.status_lbl.setText(f"✓ 已复制「{title}」，Ctrl+V 粘贴后替换【】占位符即可")
 
+    def _sync_optimizer_session(self, next_conv_id: str) -> None:
+        if next_conv_id == self._current_opt_conv_id:
+            return
+        # Save current task's draft/output before switching
+        self._opt_drafts[self._current_opt_conv_id] = (
+            self.raw_input.toPlainText(),
+            self.opt_output.toPlainText(),
+        )
+        self._current_opt_conv_id = next_conv_id
+        draft, out = self._opt_drafts.get(next_conv_id, ("", ""))
+        self._suppress_activity = True
+        try:
+            self.raw_input.setPlainText(draft)
+            self.opt_output.setPlainText(out)
+        finally:
+            self._suppress_activity = False
+
+    def apply_state_snapshot(self, snap: dict) -> None:
+        next_conv_id = str(snap.get("activeConversationId") or "")
+        self._active_conv_id = next_conv_id
+        self._sync_optimizer_session(next_conv_id)
+
+        sessions = snap.get("sessions") or []
+        self._render_session_pills(sessions)
+
+        summary = str(snap.get("summary") or "等待你的下一条指令")
+        src_mode = str(snap.get("suggestionSource") or "local")
+        cache_reused = bool(snap.get("cacheReused", snap.get("cacheHit")))
+        has_cache = bool(snap.get("hasCache"))
+        if src_mode == "codex":
+            badge = "GPT 深度缓存"
+        elif src_mode == "local_fallback":
+            badge = "降级本地建议 · 可点 GPT 重试"
+        elif src_mode == "pending":
+            badge = "执行中 · 完成后入队缓存"
+        elif cache_reused:
+            badge = "已缓存 · 切换不重问"
+        elif has_cache:
+            badge = "已生成并缓存"
+        else:
+            badge = "实时分析"
+        title_prefix = f"[{snap.get('activeTitle')}] " if snap.get("activeTitle") and len(sessions) > 1 else ""
+        items = [PromptSuggestion(**s) for s in (snap.get("suggestions") or [])]
+        self.set_suggestions(f"{title_prefix}{summary}  ({badge})", items)
+
+    def _session_icon_and_tip(self, sess: dict) -> tuple[str, str]:
+        raw_title = str(sess.get("title") or sess.get("convId") or "任务")
+        st = str(sess.get("state") or "idle")
+        unread = bool(sess.get("unreadDone"))
+        cached = bool(sess.get("cached"))
+        if st in {"think", "tool", "wait"}:
+            return "🔵", f"{raw_title}（运行中）"
+        if unread:
+            return "🟢", f"{raw_title}（新完成未读）"
+        if st == "error":
+            return "🔴", f"{raw_title}（异常）"
+        if cached:
+            return "✦", f"{raw_title}（已缓存）"
+        return "○", f"{raw_title}（待机）"
+
+    def _render_session_pills(self, sessions: list[dict]) -> None:
+        while self.sessions_bar_layout.count():
+            it = self.sessions_bar_layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+        self._session_buttons.clear()
+
+        if not sessions:
+            self.sessions_bar.setVisible(False)
+            return
+
+        self.sessions_bar.setVisible(True)
+        visible_sessions = sessions[:3]
+        overflow_sessions = sessions[3:]
+        for sess in visible_sessions:
+            cid = str(sess.get("convId") or "")
+            raw_title = str(sess.get("title") or cid[:6] or "任务")
+            short = raw_title[:8] + ("…" if len(raw_title) > 8 else "")
+            unread = bool(sess.get("unreadDone"))
+            is_active = bool(sess.get("isActive"))
+            icon, tip_line = self._session_icon_and_tip(sess)
+
+            btn = QPushButton(f"{icon} {short}")
+            btn.setObjectName("sessionPill")
+            btn.setCheckable(True)
+            btn.setChecked(is_active)
+            btn.setProperty("unread", "true" if unread else "false")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(f"{tip_line}\n点击切换该任务的建议（已缓存不会重复询问）")
+            btn.clicked.connect(lambda _chk=False, target=cid: self.select_session.emit(target))
+            self._session_buttons[cid] = btn
+            self.sessions_bar_layout.addWidget(btn)
+
+        if overflow_sessions:
+            more_btn = QPushButton(f"▾ +{len(overflow_sessions)}")
+            more_btn.setObjectName("sessionPill")
+            more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            more_btn.setToolTip("查看并切换其余并发任务")
+            menu = QMenu(more_btn)
+            for sess in overflow_sessions:
+                cid = str(sess.get("convId") or "")
+                icon, tip_line = self._session_icon_and_tip(sess)
+                act = menu.addAction(f"{icon} {tip_line}")
+                act.triggered.connect(lambda _chk=False, target=cid: self.select_session.emit(target))
+            more_btn.setMenu(menu)
+            self.sessions_bar_layout.addWidget(more_btn)
+        self.sessions_bar_layout.addStretch(1)
+
+    def _sync_codex_suggest_button(self) -> None:
+        in_flight = self._active_conv_id in self._codex_inflight_convs
+        self.refresh_codex_btn.setEnabled(not in_flight)
+        self.refresh_codex_btn.setText("GPT 思考中…" if in_flight else "✨ GPT 深度建议")
+
+    def mark_codex_suggest_finished(self, conv_id: str, res: dict) -> None:
+        self._codex_inflight_convs.discard(conv_id)
+        self._sync_codex_suggest_button()
+        if res.get("stale"):
+            self.status_lbl.setText("⚠ 任务已更新，原 GPT 深度请求已自动作废")
+        elif res.get("source") == "local_fallback":
+            self.status_lbl.setText("⚠ Codex 暂不可用，已降级为本地建议（可再点重试）")
+        elif res.get("cacheReused"):
+            self.status_lbl.setText("✦ 命中 GPT 深度缓存（任务未更新，未重复询问）")
+        else:
+            self.status_lbl.setText("✦ 已生成并缓存 GPT 深度建议")
+
     def set_suggestions(self, summary: str, suggestions: list[PromptSuggestion]) -> None:
         self.summary_lbl.setText(f"✦ {summary}")
         while self.cards_container.count():
@@ -497,15 +673,26 @@ class BubblePopup(QWidget):
             card.clicked.connect(self._on_card_clicked)
             card.edit_requested.connect(self._load_into_optimizer)
             self.cards_container.addWidget(card)
-        self.refresh_codex_btn.setEnabled(True)
-        self.refresh_codex_btn.setText("✨ GPT 深度建议")
+        self._sync_codex_suggest_button()
         self.adjustSize()
+        if self.isVisible() and self._last_pet_rect is not None:
+            self.position_near_rect(self._last_pet_rect)
 
-    def set_optimized_result(self, text: str) -> None:
-        self.opt_output.setPlainText(text)
-        self.opt_codex_btn.setEnabled(True)
-        self.opt_codex_btn.setText("✨ GPT 深度润色")
-        self.status_lbl.setText("✦ 润色完成，点击下方按钮一键复制")
+    def set_optimized_result(self, text: str, conv_id: str = "", req_seq: int = 0) -> None:
+        target_conv = conv_id or self._current_opt_conv_id
+        draft = self._opt_drafts.get(target_conv, (self.raw_input.toPlainText(), ""))[0]
+        if target_conv == self._current_opt_conv_id:
+            draft = self.raw_input.toPlainText()
+        self._opt_drafts[target_conv] = (draft, text)
+
+        if self._opt_inflight_seq is None or req_seq == self._opt_inflight_seq:
+            self._opt_inflight_seq = None
+            self.opt_codex_btn.setEnabled(True)
+            self.opt_codex_btn.setText("✨ GPT 深度润色")
+
+        if target_conv == self._current_opt_conv_id and (req_seq == 0 or req_seq == self._opt_req_seq):
+            self.opt_output.setPlainText(text)
+            self.status_lbl.setText("✦ 润色完成，点击下方按钮一键复制")
 
     def set_status_text(self, msg: str) -> None:
         self.status_lbl.setText(msg)
@@ -515,27 +702,36 @@ class BubblePopup(QWidget):
         self.status_lbl.setText("✓ 已复制提示词！切回 Antigravity 按 Ctrl+V 即可")
 
     def _load_into_optimizer(self, prompt: str) -> None:
-        self.raw_input.setPlainText(prompt)
-        self.opt_output.setPlainText(prompt)
+        self._suppress_activity = True
+        try:
+            self.raw_input.setPlainText(prompt)
+            self.opt_output.setPlainText(prompt)
+        finally:
+            self._suppress_activity = False
+        self._opt_drafts[self._current_opt_conv_id] = (prompt, prompt)
         self.switch_tab(1)
         self.raw_input.setFocus()
 
     def _on_codex_suggest(self) -> None:
-        self.refresh_codex_btn.setEnabled(False)
-        self.refresh_codex_btn.setText("GPT 思考中…")
-        self.status_lbl.setText("正在调用本机 Codex CLI 生成深度建议…")
-        self.refresh_suggestions.emit("codex")
+        self._codex_inflight_convs.add(self._active_conv_id)
+        self._sync_codex_suggest_button()
+        self.status_lbl.setText("正在检查缓存 / 调用本机 Codex CLI 生成深度建议…")
+        self.refresh_suggestions.emit("codex", self._active_conv_id, False)
 
     def _trigger_optimize(self, mode: str) -> None:
         raw = self.raw_input.toPlainText().strip()
         if not raw:
             self.status_lbl.setText("先在上方输入一句你想说的话吧~")
             return
+        self._opt_req_seq += 1
+        req_seq = self._opt_req_seq
+        self._opt_drafts[self._current_opt_conv_id] = (raw, self.opt_output.toPlainText())
         if mode == "codex":
+            self._opt_inflight_seq = req_seq
             self.opt_codex_btn.setEnabled(False)
             self.opt_codex_btn.setText("GPT 润色中…")
             self.status_lbl.setText("正在调用本机 Codex CLI 润色提示词…")
-        self.optimize_prompt.emit(raw, mode)
+        self.optimize_prompt.emit(raw, mode, self._current_opt_conv_id, req_seq)
 
     def _copy_optimized_output(self) -> None:
         text = self.opt_output.toPlainText().strip()

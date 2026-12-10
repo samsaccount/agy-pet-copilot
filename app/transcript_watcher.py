@@ -1,7 +1,8 @@
-"""Tail-watcher for Antigravity transcript.jsonl conversations."""
+"""Tail-watcher for multiple concurrent Antigravity transcript.jsonl files."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -21,7 +22,7 @@ _PATH_RE = re.compile(
 
 @dataclass
 class TaskContext:
-    """Snapshot of the latest Antigravity conversation state and context."""
+    """Snapshot of one Antigravity conversation state and context."""
 
     conversation_id: str = ""
     transcript_path: str = ""
@@ -34,6 +35,9 @@ class TaskContext:
     error_detail: str = ""
     termination_reason: str = ""
     completion_summary: str = ""
+    step_version: str = ""
+    turn_id: str = ""
+    is_user_input: bool = False
     updated_at: float = 0.0
 
 
@@ -113,6 +117,16 @@ def _extract_paths(text: str, limit: int = 6) -> list[str]:
     return found
 
 
+def _stable_entry_id(entry: dict) -> str:
+    step_idx = entry.get("step_index", "")
+    l_type = str(entry.get("type", ""))
+    l_status = str(entry.get("status", ""))
+    if step_idx != "" and step_idx is not None:
+        return f"s{step_idx}:{l_type}:{l_status}"
+    digest = hashlib.sha1(json.dumps(entry, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    return f"h{digest}:{l_type}:{l_status}"
+
+
 def parse_transcript_context(
     file_path: Path,
     conversation_id: str = "",
@@ -121,7 +135,7 @@ def parse_transcript_context(
     """Parse transcript tail into TaskContext + (step_key, is_active_turn_entry)."""
     entries = _read_tail_entries(file_path, max_bytes=tail_bytes)
     ctx = TaskContext(
-        conversation_id=conversation_id or _infer_conv_id(file_path),
+        conversation_id=conversation_id or infer_conv_id(file_path),
         transcript_path=str(file_path),
         updated_at=time.time(),
     )
@@ -134,6 +148,13 @@ def parse_transcript_context(
         if str(entry.get("type", "")) == "USER_INPUT":
             last_user_idx = idx
     turn_entries = entries[last_user_idx:] if last_user_idx >= 0 else entries[-10:]
+    if last_user_idx >= 0:
+        u_entry = entries[last_user_idx]
+        u_step = u_entry.get("step_index")
+        u_ts = str(u_entry.get("created_at") or "")
+        u_clean = clean_user_input(_extract_text(u_entry.get("content") or u_entry.get("text") or ""))
+        u_hash = hashlib.sha1(f"{u_ts}:{u_clean[:120]}".encode("utf-8")).hexdigest()[:10]
+        ctx.turn_id = f"u{u_step}" if u_step is not None and u_step != "" else f"uh_{u_hash}"
 
     tools: list[str] = []
     files: list[str] = []
@@ -174,10 +195,13 @@ def parse_transcript_context(
     l_type = str(last.get("type", ""))
     l_status = str(last.get("status", ""))
     l_calls = last.get("tool_calls") if isinstance(last.get("tool_calls"), list) else []
-    step_key = f"{file_path}:{last.get('step_index', '')}:{l_status}:{l_type}"
+    stable_ver = _stable_entry_id(last)
+    ctx.step_version = stable_ver
+    step_key = f"{file_path}:{stable_ver}"
 
     if l_type == "USER_INPUT":
         ctx.work_state = "think"
+        ctx.is_user_input = True
     elif l_type == "PLANNER_RESPONSE":
         has_ask = any("ask_question" in str(tc.get("name", "")) for tc in l_calls if isinstance(tc, dict))
         if has_ask:
@@ -200,7 +224,7 @@ def parse_transcript_context(
     return ctx, step_key, l_type in {"USER_INPUT", "PLANNER_RESPONSE", "GENERIC"}
 
 
-def _infer_conv_id(file_path: Path) -> str:
+def infer_conv_id(file_path: Path) -> str:
     parts = file_path.parts
     if ".system_generated" in parts:
         idx = parts.index(".system_generated")
@@ -209,12 +233,16 @@ def _infer_conv_id(file_path: Path) -> str:
     return file_path.parent.name
 
 
-def find_latest_transcript(brain_dir: Path = DEFAULT_BRAIN_DIR) -> tuple[Path | None, float]:
-    """Find the most recently modified Antigravity transcript.jsonl."""
+def scan_recent_transcripts(
+    brain_dir: Path = DEFAULT_BRAIN_DIR,
+    max_conversations: int = 12,
+    max_age_sec: float = 3600.0,
+) -> list[tuple[Path, float]]:
+    """Return up to max_conversations recent transcript.jsonl files sorted newest first."""
     if not brain_dir.exists():
-        return None, 0.0
-    newest_path: Path | None = None
-    newest_mtime = 0.0
+        return []
+    now = time.time()
+    found: list[tuple[Path, float]] = []
     try:
         for child in brain_dir.iterdir():
             if not child.is_dir():
@@ -222,18 +250,36 @@ def find_latest_transcript(brain_dir: Path = DEFAULT_BRAIN_DIR) -> tuple[Path | 
             candidate = child / ".system_generated" / "logs" / "transcript.jsonl"
             try:
                 st = candidate.stat()
-                if st.st_mtime > newest_mtime:
-                    newest_mtime = st.st_mtime
-                    newest_path = candidate
+                if max_age_sec <= 0 or (now - st.st_mtime) <= max_age_sec:
+                    found.append((candidate, st.st_mtime))
             except OSError:
                 continue
     except OSError:
-        return None, 0.0
-    return newest_path, newest_mtime
+        return []
+    found.sort(key=lambda item: item[1], reverse=True)
+    return found[:max_conversations]
+
+
+def find_latest_transcript(brain_dir: Path = DEFAULT_BRAIN_DIR) -> tuple[Path | None, float]:
+    """Find the most recently modified Antigravity transcript.jsonl."""
+    recent = scan_recent_transcripts(brain_dir, max_conversations=1, max_age_sec=0.0)
+    return recent[0] if recent else (None, 0.0)
+
+
+@dataclass
+class _ConvTrack:
+    conv_id: str
+    last_step_key: str = ""
+    last_step_version: str = ""
+    last_state: str = "idle"
+    was_active: bool = False
+    last_hook_at: float = 0.0
+    hook_epoch: int = 0
+    last_ctx: TaskContext = field(default_factory=TaskContext)
 
 
 class TranscriptWatcher:
-    """Background daemon polling Antigravity transcript.jsonl for state changes."""
+    """Background daemon polling multiple concurrent Antigravity transcript.jsonl files."""
 
     def __init__(
         self,
@@ -248,23 +294,33 @@ class TranscriptWatcher:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._last_file = ""
-        self._last_step_key = ""
-        self._was_active = False
-        self._last_hook_at = 0.0
-        self._current_ctx = TaskContext()
+        self._tracks: dict[str, _ConvTrack] = {}
 
     @property
     def current_context(self) -> TaskContext:
         with self._lock:
-            return self._current_ctx
+            if not self._tracks:
+                return TaskContext()
+            newest = max(self._tracks.values(), key=lambda t: t.last_ctx.updated_at)
+            return newest.last_ctx
 
     def mark_hook_event(self, work_state: str, ctx: TaskContext) -> None:
-        """Record an authoritative hook event so transcript polling yields briefly."""
+        """Record an authoritative hook event so polling yields briefly for this conversation only."""
+        conv_id = (ctx.conversation_id or "").strip() or "default"
         with self._lock:
-            self._last_hook_at = time.time()
-            self._current_ctx = ctx
-            self._was_active = work_state in {"think", "tool", "wait"}
+            tr = self._tracks.get(conv_id)
+            if tr is None:
+                tr = _ConvTrack(conv_id=conv_id)
+                self._tracks[conv_id] = tr
+            tr.last_hook_at = time.time()
+            tr.hook_epoch += 1
+            tr.last_state = work_state
+            if ctx.step_version:
+                tr.last_step_version = ctx.step_version
+                if ctx.transcript_path:
+                    tr.last_step_key = f"{ctx.transcript_path}:{ctx.step_version}"
+            tr.last_ctx = ctx
+            tr.was_active = work_state in {"think", "tool", "wait"}
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -280,56 +336,86 @@ class TranscriptWatcher:
 
     def poll_once(self) -> None:
         now = time.time()
-        with self._lock:
-            if now - self._last_hook_at < 3.0:
-                return
-
-        latest, mtime = find_latest_transcript(self.brain_dir)
-        if not latest:
-            return
-
-        age = now - mtime
-        if str(latest) != self._last_file:
-            self._last_file = str(latest)
-            self._last_step_key = ""
-            self._was_active = False
-
-        if age > 40.0:
+        recent = scan_recent_transcripts(self.brain_dir, max_conversations=12, max_age_sec=3600.0)
+        for path, mtime in recent:
+            conv_id = infer_conv_id(path)
             with self._lock:
-                prev_state = self._current_ctx.work_state
-                if prev_state != "idle":
-                    self._current_ctx.work_state = "idle"
-                    self._was_active = False
-                    ctx_copy = self._current_ctx
-                    cb = self.on_state_change
-                else:
-                    return
-            if cb:
-                cb("idle", ctx_copy, False)
-            return
+                tr = self._tracks.get(conv_id)
+                if tr is None:
+                    tr = _ConvTrack(conv_id=conv_id)
+                    self._tracks[conv_id] = tr
+                if now - tr.last_hook_at < 3.0:
+                    continue
+                read_epoch = tr.hook_epoch
 
-        ctx, step_key, _ = parse_transcript_context(latest)
-        is_new_step = bool(step_key and step_key != self._last_step_key)
-        self._last_step_key = step_key
+            age = now - mtime
+            if age > 40.0:
+                with self._lock:
+                    if tr.hook_epoch != read_epoch:
+                        continue
+                    prev_state = tr.last_state
+                    if prev_state == "idle" and tr.last_ctx.conversation_id:
+                        continue
+                ctx, step_key, _ = parse_transcript_context(path, conversation_id=conv_id)
+                ctx.work_state = "idle"
+                with self._lock:
+                    if tr.hook_epoch != read_epoch:
+                        continue
+                    tr.last_step_key = step_key
+                    tr.last_step_version = ctx.step_version
+                    tr.was_active = False
+                    changed = prev_state != "idle" or not tr.last_ctx.conversation_id
+                    tr.last_state = "idle"
+                    tr.last_ctx = ctx
+                if changed and self.on_state_change:
+                    self.on_state_change("idle", ctx, False)
+                continue
 
-        if ctx.work_state in {"think", "tool", "wait"}:
-            self._was_active = True
-            self._emit_if_changed(ctx.work_state, ctx, is_fresh_completion=False)
-        elif ctx.work_state in {"success", "error"}:
-            if is_new_step and self._was_active and age < 20.0:
-                self._was_active = False
-                self._emit_if_changed(ctx.work_state, ctx, is_fresh_completion=True)
-            elif age > 10.0:
-                self._emit_if_changed("idle", ctx, is_fresh_completion=False)
-        elif age > 25.0:
-            self._emit_if_changed("idle", ctx, is_fresh_completion=False)
+            ctx, step_key, _ = parse_transcript_context(path, conversation_id=conv_id)
+            with self._lock:
+                if tr.hook_epoch != read_epoch:
+                    continue
+                is_new_step = bool(step_key and step_key != tr.last_step_key)
+                tr.last_step_key = step_key
+                was_active = tr.was_active
 
-    def _emit_if_changed(self, state: str, ctx: TaskContext, is_fresh_completion: bool) -> None:
+            if ctx.work_state in {"think", "tool", "wait"}:
+                with self._lock:
+                    if tr.hook_epoch != read_epoch:
+                        continue
+                    tr.was_active = True
+                self._emit_if_changed(tr, ctx.work_state, ctx, is_fresh_completion=False, read_epoch=read_epoch)
+            elif ctx.work_state in {"success", "error"}:
+                if is_new_step and was_active and age < 20.0:
+                    with self._lock:
+                        if tr.hook_epoch != read_epoch:
+                            continue
+                        tr.was_active = False
+                    self._emit_if_changed(tr, ctx.work_state, ctx, is_fresh_completion=True, read_epoch=read_epoch)
+                elif age > 10.0:
+                    self._emit_if_changed(tr, "idle", ctx, is_fresh_completion=False, read_epoch=read_epoch)
+            elif age > 25.0:
+                self._emit_if_changed(tr, "idle", ctx, is_fresh_completion=False, read_epoch=read_epoch)
+
+    def _emit_if_changed(
+        self,
+        tr: _ConvTrack,
+        state: str,
+        ctx: TaskContext,
+        is_fresh_completion: bool,
+        read_epoch: int,
+    ) -> None:
         ctx.work_state = state
         with self._lock:
-            prev = self._current_ctx.work_state
-            self._current_ctx = ctx
-            if not is_fresh_completion and state == prev:
+            if tr.hook_epoch != read_epoch or (time.time() - tr.last_hook_at < 3.0):
+                return
+            prev_state = tr.last_state
+            prev_ver = tr.last_step_version
+            had_ctx = bool(tr.last_ctx.conversation_id)
+            tr.last_state = state
+            tr.last_step_version = ctx.step_version
+            tr.last_ctx = ctx
+            if not is_fresh_completion and had_ctx and state == prev_state and ctx.step_version == prev_ver:
                 return
         if self.on_state_change:
             self.on_state_change(state, ctx, is_fresh_completion)

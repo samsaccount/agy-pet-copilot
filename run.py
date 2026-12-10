@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QApplication
 from app.config import (
     DEFAULT_ASSETS_DIR,
     DEFAULT_BRAIN_DIR,
+    DEFAULT_DATA_DIR,
     DEFAULT_HOST,
     DEFAULT_PORT,
     DEFAULT_PREFS_PATH,
@@ -30,6 +31,7 @@ from app.config import (
 )
 from app.local_server import PetStateHub, create_http_server
 from app.pet_window import PetWindow
+from app.session_store import DEFAULT_CACHE_PATH
 from app.sprite_engine import SpriteEngine
 from app.transcript_watcher import TranscriptWatcher
 
@@ -110,7 +112,10 @@ def _run_app(args: argparse.Namespace) -> int:
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
 
-    hub = PetStateHub()
+    cache_path = None if args.smoke_test else (
+        DEFAULT_CACHE_PATH if args.port == DEFAULT_PORT else DEFAULT_DATA_DIR / f"session_cache_{args.port}.json"
+    )
+    hub = PetStateHub(cache_path=cache_path)
     sprites = SpriteEngine(args.assets_dir, muted=prefs.muted)
     pet = PetWindow(
         hub=hub,
@@ -125,6 +130,7 @@ def _run_app(args: argparse.Namespace) -> int:
     srv_thread.start()
 
     watcher = TranscriptWatcher(brain_dir=DEFAULT_BRAIN_DIR, on_state_change=hub.update_from_watcher)
+    hub.attach_watcher(watcher)
     watcher.start()
 
     def cleanup() -> None:

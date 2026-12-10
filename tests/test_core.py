@@ -23,14 +23,16 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.config import DEFAULT_ASSETS_DIR, PetPrefs  # noqa: E402
 from app.local_server import PetStateHub, create_http_server  # noqa: E402
 from app.prompt_engine import (  # noqa: E402
+    PromptSuggestion,
     filter_builtin_prompts,
     generate_local_suggestions,
     list_prompt_scenes,
     load_builtin_prompts,
     optimize_prompt_local,
 )
+from app.session_store import SessionQueueManager  # noqa: E402
 from app.sprite_engine import SpriteEngine, slice_webp_sheet  # noqa: E402
-from app.transcript_watcher import TaskContext, parse_transcript_context  # noqa: E402
+from app.transcript_watcher import TaskContext, TranscriptWatcher, parse_transcript_context  # noqa: E402
 
 
 class TestCorePipeline(unittest.TestCase):
@@ -250,6 +252,313 @@ class TestCorePipeline(unittest.TestCase):
         finally:
             pet.shutdown()
             sprites.shutdown()
+
+    def test_concurrent_watcher_and_session_cache_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            brain = root / "brain"
+            cache_file = root / "session_cache.json"
+
+            # Prepare two concurrent conversations A and B
+            ta = brain / "conv-a" / ".system_generated" / "logs" / "transcript.jsonl"
+            tb = brain / "conv-b" / ".system_generated" / "logs" / "transcript.jsonl"
+            ta.parent.mkdir(parents=True, exist_ok=True)
+            tb.parent.mkdir(parents=True, exist_ok=True)
+
+            def write_jsonl(p: Path, rows: list[dict]) -> None:
+                p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+
+            write_jsonl(ta, [{"step_index": 1, "type": "USER_INPUT", "content": "优化登录接口"}])
+            write_jsonl(tb, [{"step_index": 1, "type": "USER_INPUT", "content": "修复图表样式"}])
+
+            gen_calls: list[str] = []
+
+            def counting_gen(ctx: TaskContext) -> tuple[str, list[PromptSuggestion]]:
+                gen_calls.append(f"{ctx.conversation_id}:{ctx.step_version}")
+                return generate_local_suggestions(ctx)
+
+            hub = PetStateHub(cache_path=cache_file, local_generator=counting_gen)
+            watcher = TranscriptWatcher(brain_dir=brain, on_state_change=hub.update_from_watcher)
+            hub.attach_watcher(watcher)
+
+            # Poll 1: both A and B are active
+            watcher.poll_once()
+            self.assertEqual(len(hub.store.sessions), 2)
+            self.assertEqual(len(gen_calls), 0)
+
+            # Complete A and B
+            write_jsonl(
+                ta,
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "优化登录接口"},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "完成A"},
+                ],
+            )
+            write_jsonl(
+                tb,
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "修复图表样式"},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "完成B"},
+                ],
+            )
+            watcher.poll_once()
+            self.assertEqual(len(gen_calls), 2)  # generated once for A, once for B
+
+            # Switch back and forth A -> B -> A: ZERO additional generator calls!
+            s_a1 = hub.select_session("conv-a")
+            self.assertTrue(s_a1["cacheHit"])
+            s_b1 = hub.select_session("conv-b")
+            self.assertTrue(s_b1["cacheHit"])
+            s_a2 = hub.select_session("conv-a")
+            self.assertTrue(s_a2["cacheHit"])
+            self.assertEqual(len(gen_calls), 2)
+
+            # Verify persisted cache reloads cleanly across restart
+            reloaded = SessionQueueManager(cache_path=cache_file)
+            self.assertIn("conv-a", reloaded.suggestion_cache)
+            self.assertIn("conv-b", reloaded.suggestion_cache)
+
+            # Now ONLY task A updates with a new turn -> A must pop out of cache AND disk, B stays cached!
+            hub.handle_hook_payload(
+                {
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 0,
+                    "conversationId": "conv-a",
+                    "lastUserInput": "给登录接口加限流",
+                }
+            )
+            self.assertNotIn("conv-a", hub.store.suggestion_cache)
+            self.assertIn("conv-b", hub.store.suggestion_cache)
+
+            reloaded_after_pop = SessionQueueManager(cache_path=cache_file)
+            self.assertNotIn("conv-a", reloaded_after_pop.suggestion_cache)
+            self.assertIn("conv-b", reloaded_after_pop.suggestion_cache)
+
+            # Complete A's new turn -> generates ONLY for A's new turn (total=3)
+            res_stop_a = hub.handle_hook_payload(
+                {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "conversationId": "conv-a",
+                    "lastUserInput": "给登录接口加限流",
+                }
+            )
+            self.assertFalse(res_stop_a["cacheReused"])
+            self.assertEqual(len(gen_calls), 3)
+            self.assertIn("conv-a", hub.store.suggestion_cache)
+
+    def test_anti_focus_stealing_and_stale_async_guard(self) -> None:
+        store = SessionQueueManager(cache_path=None)
+        # Task A starts then Task B starts (B becomes active user focus)
+        store.on_task_event("think", TaskContext(conversation_id="conv-a", last_user_input="任务A"), source="hook")
+        store.on_task_event("think", TaskContext(conversation_id="conv-b", last_user_input="任务B"), source="hook")
+        self.assertEqual(store.active_conv_id, "conv-b")
+
+        # Task A finishes in background while Task B is still running/active -> must NOT steal focus!
+        res_a_done = store.on_task_event(
+            "success",
+            TaskContext(conversation_id="conv-a", last_user_input="任务A", step_version="s2:PLANNER_RESPONSE:DONE"),
+            is_fresh_completion=True,
+            source="hook",
+        )
+        self.assertFalse(res_a_done["should_auto_pop"])
+        self.assertEqual(store.active_conv_id, "conv-b")
+        self.assertTrue(store.sessions["conv-a"].unread_done)
+
+        # Stale async write guard: start slow Codex generation for A at v1, mutate A to v2 mid-flight
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_codex(ctx: TaskContext) -> tuple[str, list[PromptSuggestion]]:
+            entered.set()
+            release.wait(timeout=3.0)
+            return "STALE_CODEX", [PromptSuggestion(title="过时建议", tag="AI", prompt="stale")]
+
+        holder: dict = {}
+
+        def run_slow() -> None:
+            holder["out"] = store.get_or_compute_suggestions("conv-a", mode="codex", codex_fn=slow_codex)
+
+        t = threading.Thread(target=run_slow)
+        t.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+
+        # Meanwhile task A starts a new turn -> pops cache and advances version
+        store.on_task_event("think", TaskContext(conversation_id="conv-a", last_user_input="任务A新一轮"), source="hook")
+        release.set()
+        t.join(timeout=3.0)
+
+        # Stale Codex result must NOT overwrite cache for conv-a, and caller sees stale=True
+        self.assertNotIn("conv-a", store.suggestion_cache)
+        self.assertTrue(holder["out"][5])
+
+    def test_codex_review_regressions_step_progression_and_draft_isolation(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from app.pet_window import PetWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tp = root / "brain" / "conv-real" / ".system_generated" / "logs" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True, exist_ok=True)
+            tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "排查缓存问题"}),
+                        json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "RUNNING", "tool_calls": [{"name": "read_file"}]}),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            hub = PetStateHub(cache_path=None)
+            watcher = TranscriptWatcher(brain_dir=root / "brain", on_state_change=hub.update_from_watcher)
+            hub.attach_watcher(watcher)
+
+            # Hook without conversationId MUST infer conv-real from transcriptPath (not "default")
+            res = hub.handle_hook_payload({"hookEventName": "PreToolUse", "transcriptPath": str(tp)})
+            self.assertEqual(res["conversationId"], "conv-real")
+            self.assertNotIn("default", hub.store.sessions)
+
+            # Cache during step 2, then watcher sees tool step 3 -> must invalidate step 2 cache!
+            hub.select_session("conv-real")
+            self.assertIn("conv-real", hub.store.suggestion_cache)
+            # Clear hook suppression to simulate normal polling
+            watcher._tracks["conv-real"].last_hook_at = 0.0
+            tp.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "排查缓存问题"}),
+                        json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "RUNNING", "tool_calls": [{"name": "edit_file"}]}),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            watcher.poll_once()
+            self.assertNotIn("conv-real", hub.store.suggestion_cache)
+
+        # Fallback status does not masquerade as "codex", and unknown explicit ID returns found=False
+        store = SessionQueueManager(cache_path=None)
+        store.on_task_event("success", TaskContext(conversation_id="conv-x", last_user_input="测试回退"), source="hook")
+        out_fb = store.get_or_compute_suggestions(
+            "conv-x",
+            mode="codex",
+            codex_fn=lambda ctx: (*generate_local_suggestions(ctx), "local_fallback"),
+        )
+        self.assertEqual(out_fb[2], "local_fallback")
+        self.assertEqual(store.suggestion_cache["conv-x"].source_mode, "local_fallback")
+
+        out_unknown = store.get_or_compute_suggestions("missing-id")
+        self.assertFalse(out_unknown[4])
+
+        # UI: per-session optimizer drafts, stale snapshot sequence guard, and >3 overflow menu
+        app = QApplication.instance() or QApplication([])
+        ui_hub = PetStateHub(cache_path=None)
+        sprites = SpriteEngine(DEFAULT_ASSETS_DIR, muted=True)
+        pet = PetWindow(hub=ui_hub, sprite_engine=sprites, prefs=PetPrefs(), enable_tray=False, demo_bubble=False)
+        try:
+            for idx in range(5):
+                ui_hub.handle_hook_payload(
+                    {
+                        "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "conversationId": f"c-{idx}",
+                        "lastUserInput": f"并发任务{idx}",
+                    }
+                )
+            app.processEvents()
+            # 5 sessions: 3 pill buttons + 1 overflow "▾ +2" button
+            self.assertEqual(len(pet.bubble._session_buttons), 3)
+            self.assertEqual(len(ui_hub.store.list_session_pills(limit=None)), 5)
+
+            # Draft isolation across task switch + stale optimizer reply guard
+            ui_hub.select_session("c-0")
+            app.processEvents()
+            pet.bubble.raw_input.setPlainText("任务0草稿")
+            pet.bubble.set_optimized_result("任务0结果", conv_id="c-0", req_seq=0)
+
+            ui_hub.select_session("c-1")
+            app.processEvents()
+            self.assertEqual(pet.bubble.raw_input.toPlainText(), "")
+            pet.bubble.raw_input.setPlainText("任务1草稿")
+            # Late reply for c-0 must NOT overwrite c-1 editor
+            pet.bubble.set_optimized_result("迟到的任务0结果", conv_id="c-0", req_seq=99)
+            self.assertEqual(pet.bubble.opt_output.toPlainText(), "")
+
+            # Switch back to c-0 -> sees saved c-0 output
+            ui_hub.select_session("c-0")
+            app.processEvents()
+            self.assertEqual(pet.bubble.raw_input.toPlainText(), "任务0草稿")
+            self.assertEqual(pet.bubble.opt_output.toPlainText(), "迟到的任务0结果")
+
+            # Stale snapshot sequence guard
+            cur_seq = pet._last_snapshot_seq
+            stale_snap = ui_hub.get_snapshot()
+            stale_snap["snapshotSeq"] = cur_seq - 1
+            stale_snap["activeConversationId"] = "c-4"
+            pet._handle_state_snapshot(stale_snap, False)
+            self.assertEqual(pet.bubble._active_conv_id, "c-0")
+        finally:
+            pet.shutdown()
+            sprites.shutdown()
+
+    def test_concurrent_http_and_ui_task_pills(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from app.pet_window import PetWindow
+
+        gen_count = 0
+
+        def counted_local(ctx: TaskContext) -> tuple[str, list[PromptSuggestion]]:
+            nonlocal gen_count
+            gen_count += 1
+            return generate_local_suggestions(ctx)
+
+        app = QApplication.instance() or QApplication([])
+        hub = PetStateHub(cache_path=None, local_generator=counted_local)
+        server = create_http_server(hub, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        sprites = SpriteEngine(DEFAULT_ASSETS_DIR, muted=True)
+        pet = PetWindow(hub=hub, sprite_engine=sprites, prefs=PetPrefs(), enable_tray=False, demo_bubble=False)
+        try:
+            # Run A -> finish A, then start B, finish A again -> B stays active, A has unread dot
+            hub.handle_hook_payload(
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "conversationId": "conv-a", "lastUserInput": "任务Alpha"}
+            )
+            hub.handle_hook_payload(
+                {"hookEventName": "PreInvocation", "invocationNum": 0, "conversationId": "conv-b", "lastUserInput": "任务Beta"}
+            )
+            hub.handle_hook_payload(
+                {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "conv-a", "lastUserInput": "任务Alpha"}
+            )
+            app.processEvents()
+            before_switch_count = gen_count
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sessions", timeout=2) as r:
+                s_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(s_data["activeConversationId"], "conv-b")
+                self.assertEqual(len(s_data["sessions"]), 2)
+
+            pet.show_bubble_pop(burst=False)
+            app.processEvents()
+            self.assertIn("conv-a", pet.bubble._session_buttons)
+            self.assertIn("conv-b", pet.bubble._session_buttons)
+            self.assertEqual(pet.bubble._session_buttons["conv-a"].property("unread"), "true")
+
+            # Click conv-a pill in UI -> switches cards with ZERO new generator calls and clears unread
+            pet.bubble._session_buttons["conv-a"].click()
+            app.processEvents()
+            self.assertEqual(gen_count, before_switch_count)
+            self.assertIn("任务Alpha", pet.bubble.summary_lbl.text())
+            self.assertEqual(pet.bubble._session_buttons["conv-a"].property("unread"), "false")
+        finally:
+            pet.shutdown()
+            sprites.shutdown()
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

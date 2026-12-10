@@ -300,11 +300,11 @@ def _run_codex_prompt(prompt: str, timeout_sec: int = 60) -> str:
     return out
 
 
-def generate_codex_suggestions(
+def generate_codex_suggestions_with_status(
     ctx: TaskContext | None,
     timeout_sec: int = 60,
-) -> tuple[str, list[PromptSuggestion]]:
-    """Ask local Codex CLI to craft 3 tailored follow-up prompts; falls back to local on error."""
+) -> tuple[str, list[PromptSuggestion], str]:
+    """Ask local Codex CLI for 3 follow-up prompts, returning actual source ('codex'|'local_fallback')."""
     if ctx is None:
         ctx = TaskContext()
     ctx_blob = json.dumps(
@@ -329,7 +329,6 @@ def generate_codex_suggestions(
     )
     try:
         raw = _run_codex_prompt(meta_prompt, timeout_sec=timeout_sec)
-        # Extract JSON block if wrapped
         start = raw.find("{")
         end = raw.rfind("}")
         if start >= 0 and end > start:
@@ -347,10 +346,20 @@ def generate_codex_suggestions(
                     )
                 )
         if items:
-            return summary, items
+            return summary, items, "codex"
     except Exception:
         pass
-    return generate_local_suggestions(ctx)
+    fb_summary, fb_items = generate_local_suggestions(ctx)
+    return fb_summary, fb_items, "local_fallback"
+
+
+def generate_codex_suggestions(
+    ctx: TaskContext | None,
+    timeout_sec: int = 60,
+) -> tuple[str, list[PromptSuggestion]]:
+    """Ask local Codex CLI to craft 3 tailored follow-up prompts; falls back to local on error."""
+    summary, items, _src = generate_codex_suggestions_with_status(ctx, timeout_sec=timeout_sec)
+    return summary, items
 
 
 def optimize_prompt_codex(
