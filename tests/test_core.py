@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -19,9 +20,15 @@ if VENV_SITE.exists() and str(VENV_SITE) not in sys.path:
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.config import DEFAULT_ASSETS_DIR  # noqa: E402
+from app.config import DEFAULT_ASSETS_DIR, PetPrefs  # noqa: E402
 from app.local_server import PetStateHub, create_http_server  # noqa: E402
-from app.prompt_engine import generate_local_suggestions, optimize_prompt_local  # noqa: E402
+from app.prompt_engine import (  # noqa: E402
+    filter_builtin_prompts,
+    generate_local_suggestions,
+    list_prompt_scenes,
+    load_builtin_prompts,
+    optimize_prompt_local,
+)
 from app.sprite_engine import SpriteEngine, slice_webp_sheet  # noqa: E402
 from app.transcript_watcher import TaskContext, parse_transcript_context  # noqa: E402
 
@@ -120,6 +127,23 @@ class TestCorePipeline(unittest.TestCase):
                 opt = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(opt["ok"])
                 self.assertIn("核心目标", opt["optimized"])
+
+            # 4. Built-in prompt library endpoint
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/prompts", timeout=2) as r:
+                lib = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(lib["ok"])
+                self.assertEqual(lib["count"], 20)
+                self.assertEqual(len(lib["scenes"]), 6)
+
+            q_url = (
+                f"http://127.0.0.1:{port}/api/prompts?scene="
+                + urllib.parse.quote("架构优化")
+                + "&q=100"
+            )
+            with urllib.request.urlopen(q_url, timeout=2) as r:
+                filtered = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(filtered["count"], 1)
+                self.assertEqual(filtered["prompts"][0]["title"], "100倍妄想式极限优化")
         finally:
             server.shutdown()
             server.server_close()
@@ -146,6 +170,86 @@ class TestCorePipeline(unittest.TestCase):
         self.assertEqual(SpriteEngine.detect_hit_zone(0.58, 0.35), "hairpin")
         self.assertEqual(SpriteEngine.detect_hit_zone(0.50, 0.24), "ahoge")
         self.assertEqual(SpriteEngine.detect_hit_zone(0.60, 0.80), "tail")
+
+    def test_builtin_prompt_library_schema(self) -> None:
+        items = load_builtin_prompts()
+        self.assertEqual(len(items), 20)
+        scenes = list_prompt_scenes(items)
+        self.assertEqual(scenes, ["需求对齐", "架构优化", "审查排错", "学习调研", "方案决策", "深度复盘"])
+
+        titles = [item.title for item in items]
+        self.assertEqual(len(titles), len(set(titles)), "Duplicate prompt titles found")
+
+        for item in items:
+            self.assertTrue(item.title, "Missing title")
+            self.assertTrue(item.scene, f"Missing scene on {item.title}")
+            self.assertTrue(item.reason, f"Missing reason on {item.title}")
+            self.assertTrue(item.source, f"Missing source on {item.title}")
+            self.assertIn("【", item.prompt, f"Missing placeholder start on {item.title}")
+            self.assertIn("】", item.prompt, f"Missing placeholder end on {item.title}")
+
+        # Verify deduplicated merges retain both sources
+        merged_100x = next(i for i in items if i.title == "100倍妄想式极限优化")
+        self.assertIn("土豆姐", merged_100x.source)
+        self.assertIn("卡兹克", merged_100x.source)
+
+        self.assertEqual(len(filter_builtin_prompts(items, scene="架构优化")), 4)
+        self.assertEqual(len(filter_builtin_prompts(items, query="钢人")), 1)
+
+    def test_prompt_library_visible_and_selectable_in_pet_ui(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from app.pet_window import PetWindow
+
+        app = QApplication.instance() or QApplication([])
+        hub = PetStateHub()
+        sprites = SpriteEngine(DEFAULT_ASSETS_DIR, muted=True)
+        pet = PetWindow(hub=hub, sprite_engine=sprites, prefs=PetPrefs(), enable_tray=False, demo_bubble=False)
+        try:
+            # 1. Existing dynamic suggestions remain intact on Tab 0
+            self.assertEqual(pet.bubble.stack.currentIndex(), 0)
+            self.assertEqual(pet.bubble.cards_container.count(), 3)
+
+            # 2. Open library via the pet's normal UI entry
+            pet.open_prompt_library()
+            app.processEvents()
+            self.assertTrue(pet.bubble.isVisible())
+            self.assertEqual(pet.bubble.stack.currentIndex(), 2)
+            self.assertTrue(pet.bubble.tab_lib_btn.isChecked())
+            self.assertEqual(len(pet.bubble._lib_cards), 20)
+
+            # 3. Filter by scene pill and search box
+            pet.bubble._scene_buttons["方案决策"].click()
+            app.processEvents()
+            self.assertEqual(len(pet.bubble._lib_cards), 3)
+
+            pet.bubble.lib_search.setText("钢人")
+            app.processEvents()
+            self.assertEqual(len(pet.bubble._lib_cards), 1)
+            card = pet.bubble._lib_cards[0]
+            self.assertEqual(card._item.title, "双向钢人论证")
+
+            # 4. Click card -> copies full prompt with placeholder to clipboard
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+            app.processEvents()
+            clip_text = app.clipboard().text()
+            self.assertIn("双向钢人论证", clip_text)
+            self.assertIn("【写清问题、两个选项、目标和现实约束】", clip_text)
+
+            # 5. Filter another prompt & click "润色" -> loads into Optimizer Tab 1
+            pet.bubble._scene_buttons["全部"].click()
+            pet.bubble.lib_search.setText("100倍")
+            app.processEvents()
+            self.assertEqual(len(pet.bubble._lib_cards), 1)
+            pet.bubble._lib_cards[0].edit_btn.click()
+            app.processEvents()
+            self.assertEqual(pet.bubble.stack.currentIndex(), 1)
+            self.assertIn("100倍", pet.bubble.raw_input.toPlainText())
+        finally:
+            pet.shutdown()
+            sprites.shutdown()
 
 
 if __name__ == "__main__":

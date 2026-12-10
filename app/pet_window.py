@@ -145,6 +145,7 @@ class PetWindow(QWidget):
             snap["summary"],
             [PromptSuggestion(**s) for s in snap["suggestions"]],
         )
+        self.bubble.set_builtin_prompts(self.hub.builtin_prompts)
         self.bubble.copy_prompt.connect(self._copy_to_clipboard)
         self.bubble.refresh_suggestions.connect(self._on_refresh_suggestions)
         self.bubble.optimize_prompt.connect(self._on_optimize_prompt)
@@ -216,6 +217,7 @@ class PetWindow(QWidget):
         menu = QMenu()
         menu.addAction("✦ 展开/收起建议气泡", self.toggle_bubble)
         menu.addAction("✎ 打开提示词润色器", self.open_optimizer)
+        menu.addAction("📚 打开提示词库", self.open_prompt_library)
         menu.addAction("🎉 模拟任务完成弹气泡", self.simulate_task_done)
         menu.addSeparator()
         menu.addAction("📍 贴回屏幕右下角", self._dock_bottom_right)
@@ -303,6 +305,12 @@ class PetWindow(QWidget):
         self.show_bubble_pop(burst=False)
         self.bubble.activateWindow()
         self.bubble.raw_input.setFocus()
+
+    def open_prompt_library(self) -> None:
+        self.bubble.switch_tab(2)
+        self.show_bubble_pop(burst=False)
+        self.bubble.activateWindow()
+        self.bubble.lib_search.setFocus()
 
     def simulate_task_done(self) -> None:
         self.hub.handle_hook_payload(
@@ -440,6 +448,7 @@ class PetWindow(QWidget):
         menu = QMenu(self)
         menu.addAction("✦ 展开 / 收起建议气泡", self.toggle_bubble)
         menu.addAction("✎ 打开提示词润色器", self.open_optimizer)
+        menu.addAction("📚 打开提示词库", self.open_prompt_library)
         menu.addAction("🎉 模拟任务完成弹气泡", self.simulate_task_done)
         menu.addSeparator()
 

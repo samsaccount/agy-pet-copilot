@@ -7,18 +7,83 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 from app.transcript_watcher import TaskContext
+
+BUILTIN_PROMPTS_PATH = Path(__file__).resolve().parent / "builtin_prompts.json"
 
 
 @dataclass
 class PromptSuggestion:
-    """One clickable follow-up prompt card displayed inside the pet bubble."""
+    """One clickable follow-up or built-in prompt card displayed inside the pet bubble."""
 
     title: str
     tag: str
     prompt: str
     reason: str = ""
+    scene: str = ""
+    source: str = ""
+
+
+def load_builtin_prompts(path: Path = BUILTIN_PROMPTS_PATH) -> list[PromptSuggestion]:
+    """Load the curated built-in prompt library from JSON."""
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        items: list[PromptSuggestion] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            prompt = str(entry.get("prompt") or "").strip()
+            if not title or not prompt:
+                continue
+            items.append(
+                PromptSuggestion(
+                    title=title,
+                    tag=str(entry.get("tag") or entry.get("scene") or "模板").strip(),
+                    prompt=prompt,
+                    reason=str(entry.get("reason") or "").strip(),
+                    scene=str(entry.get("scene") or "").strip(),
+                    source=str(entry.get("source") or "").strip(),
+                )
+            )
+        return items
+    except Exception:
+        return []
+
+
+def list_prompt_scenes(items: list[PromptSuggestion]) -> list[str]:
+    """Return unique scene categories in their original curated order."""
+    scenes: list[str] = []
+    for item in items:
+        if item.scene and item.scene not in scenes:
+            scenes.append(item.scene)
+    return scenes
+
+
+def filter_builtin_prompts(
+    items: list[PromptSuggestion],
+    scene: str = "全部",
+    query: str = "",
+) -> list[PromptSuggestion]:
+    """Filter built-in prompts by scene category and case-insensitive keyword."""
+    q = (query or "").strip().lower()
+    want_scene = (scene or "").strip()
+    out: list[PromptSuggestion] = []
+    for item in items:
+        if want_scene and want_scene != "全部" and item.scene != want_scene:
+            continue
+        if q:
+            haystack = "\n".join((item.title, item.scene, item.tag, item.reason, item.prompt, item.source)).lower()
+            if q not in haystack:
+                continue
+        out.append(item)
+    return out
 
 
 def _short_topic(ctx: TaskContext) -> str:

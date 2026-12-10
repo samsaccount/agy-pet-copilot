@@ -6,9 +6,12 @@ from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QTextEdit,
@@ -16,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.prompt_engine import PromptSuggestion
+from app.prompt_engine import PromptSuggestion, filter_builtin_prompts, list_prompt_scenes
 
 
 class SuggestionCard(QFrame):
@@ -25,11 +28,24 @@ class SuggestionCard(QFrame):
     clicked = Signal(str)
     edit_requested = Signal(str)
 
-    def __init__(self, item: PromptSuggestion, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        item: PromptSuggestion,
+        parent: QWidget | None = None,
+        click_label: str | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._item = item
         self._prompt = item.prompt
+        self._click_label = click_label
         self.setObjectName("suggestionCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        tip_parts = [item.reason] if item.reason else []
+        if item.source:
+            tip_parts.append(f"来源：{item.source}")
+        tip_parts.append("点击整张卡片即可复制完整提示词")
+        self.setToolTip("\n".join(tip_parts))
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 8, 8, 8)
@@ -49,23 +65,33 @@ class SuggestionCard(QFrame):
         top_row.addWidget(title_lbl, 1)
         top_row.addWidget(tag_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
-        preview = item.prompt.replace("\n", " ")
-        if len(preview) > 54:
-            preview = preview[:54] + "…"
+        if item.reason:
+            preview = item.reason
+        else:
+            preview = item.prompt.replace("\n", " ")
+            if len(preview) > 54:
+                preview = preview[:54] + "…"
         sub_lbl = QLabel(preview)
         sub_lbl.setObjectName("cardPreview")
         sub_lbl.setWordWrap(True)
 
         text_col.addLayout(top_row)
         text_col.addWidget(sub_lbl)
+
+        if item.source:
+            src_lbl = QLabel(f"来源：{item.source}")
+            src_lbl.setObjectName("cardSource")
+            src_lbl.setWordWrap(True)
+            text_col.addWidget(src_lbl)
+
         layout.addLayout(text_col, 1)
 
-        edit_btn = QPushButton("润色")
-        edit_btn.setObjectName("cardEditBtn")
-        edit_btn.setToolTip("载入到提示词润色器继续微调")
-        edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        edit_btn.clicked.connect(lambda: self.edit_requested.emit(self._prompt))
-        layout.addWidget(edit_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.edit_btn = QPushButton("润色")
+        self.edit_btn.setObjectName("cardEditBtn")
+        self.edit_btn.setToolTip("载入到提示词润色器填写占位符或微调")
+        self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_btn.clicked.connect(lambda: self.edit_requested.emit(self._prompt))
+        layout.addWidget(self.edit_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -88,7 +114,12 @@ class BubblePopup(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedWidth(356)
+        self.setFixedWidth(392)
+        self._builtin_prompts: list[PromptSuggestion] = []
+        self._active_scene = "全部"
+        self._scene_buttons: dict[str, QPushButton] = {}
+        self._lib_cards: list[SuggestionCard] = []
+        self._last_pet_rect: QRect | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
@@ -116,6 +147,11 @@ class BubblePopup(QWidget):
         self.tab_opt_btn.setCheckable(True)
         self.tab_opt_btn.clicked.connect(lambda: self.switch_tab(1))
 
+        self.tab_lib_btn = QPushButton("📚 提示词库")
+        self.tab_lib_btn.setObjectName("tabBtn")
+        self.tab_lib_btn.setCheckable(True)
+        self.tab_lib_btn.clicked.connect(lambda: self.switch_tab(2))
+
         close_btn = QPushButton("✕")
         close_btn.setObjectName("closeBtn")
         close_btn.setFixedSize(26, 26)
@@ -124,6 +160,7 @@ class BubblePopup(QWidget):
 
         head.addWidget(self.tab_suggest_btn)
         head.addWidget(self.tab_opt_btn)
+        head.addWidget(self.tab_lib_btn)
         head.addStretch(1)
         head.addWidget(close_btn)
         root.addLayout(head)
@@ -205,6 +242,43 @@ class BubblePopup(QWidget):
 
         self.stack.addWidget(page_o)
 
+        # Page 2: Curated Prompt Library
+        page_l = QWidget()
+        pl_lay = QVBoxLayout(page_l)
+        pl_lay.setContentsMargins(0, 0, 0, 0)
+        pl_lay.setSpacing(7)
+
+        self.lib_search = QLineEdit()
+        self.lib_search.setObjectName("libSearch")
+        self.lib_search.setPlaceholderText("🔍 搜索名称、场景、提示词或来源…")
+        self.lib_search.textChanged.connect(lambda _t: self._render_library_cards())
+        pl_lay.addWidget(self.lib_search)
+
+        self.lib_scenes_grid = QGridLayout()
+        self.lib_scenes_grid.setSpacing(5)
+        pl_lay.addLayout(self.lib_scenes_grid)
+
+        self.lib_count_lbl = QLabel("共 0 条可复用提示词")
+        self.lib_count_lbl.setObjectName("mutedHint")
+        pl_lay.addWidget(self.lib_count_lbl)
+
+        self.lib_scroll = QScrollArea()
+        self.lib_scroll.setObjectName("libScroll")
+        self.lib_scroll.setWidgetResizable(True)
+        self.lib_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.lib_scroll.setFixedHeight(290)
+
+        self.lib_scroll_inner = QWidget()
+        self.lib_scroll_inner.setObjectName("libScrollInner")
+        self.lib_cards_layout = QVBoxLayout(self.lib_scroll_inner)
+        self.lib_cards_layout.setContentsMargins(0, 0, 4, 0)
+        self.lib_cards_layout.setSpacing(7)
+        self.lib_cards_layout.addStretch(1)
+        self.lib_scroll.setWidget(self.lib_scroll_inner)
+        pl_lay.addWidget(self.lib_scroll)
+
+        self.stack.addWidget(page_l)
+
         self.status_lbl = QLabel("点击卡片直接复制 · 可拖拽 Gemini 娘移动")
         self.status_lbl.setObjectName("statusFoot")
         root.addWidget(self.status_lbl)
@@ -263,6 +337,44 @@ class BubblePopup(QWidget):
             }
             #cardTitle { font-size: 12.5px; font-weight: 600; color: #f5f7ff; }
             #cardPreview { font-size: 11px; color: #9ea8cc; }
+            #cardSource { font-size: 10.5px; color: #7e88b0; }
+            #libSearch {
+                background-color: rgba(11, 13, 22, 220);
+                border: 1px solid rgba(167, 116, 255, 95);
+                border-radius: 8px;
+                padding: 6px 9px;
+                color: #f3f5ff;
+                font-size: 12px;
+            }
+            #scenePill {
+                background-color: rgba(255, 255, 255, 14);
+                color: #b7c0e3;
+                border: 1px solid rgba(255, 255, 255, 24);
+                border-radius: 7px;
+                padding: 3px 8px;
+                font-size: 11px;
+            }
+            #scenePill:checked {
+                background-color: rgba(111, 182, 255, 58);
+                border-color: rgba(111, 182, 255, 190);
+                color: #ffffff;
+                font-weight: 600;
+            }
+            #libScroll, #libScrollInner {
+                background-color: transparent;
+                border: none;
+            }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 6px;
+                margin: 2px 0;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(167, 116, 255, 110);
+                border-radius: 3px;
+                min-height: 24px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
             #cardTag {
                 background-color: rgba(111, 182, 255, 45);
                 color: #9ad1ff;
@@ -313,7 +425,65 @@ class BubblePopup(QWidget):
         self.stack.setCurrentIndex(idx)
         self.tab_suggest_btn.setChecked(idx == 0)
         self.tab_opt_btn.setChecked(idx == 1)
+        self.tab_lib_btn.setChecked(idx == 2)
         self.adjustSize()
+        if self.isVisible() and self._last_pet_rect is not None:
+            self.position_near_rect(self._last_pet_rect)
+
+    def set_builtin_prompts(self, items: list[PromptSuggestion]) -> None:
+        self._builtin_prompts = list(items)
+        self._rebuild_scene_pills()
+        self._render_library_cards()
+
+    def _rebuild_scene_pills(self) -> None:
+        while self.lib_scenes_grid.count():
+            it = self.lib_scenes_grid.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+        self._scene_buttons.clear()
+
+        scenes = ["全部", *list_prompt_scenes(self._builtin_prompts)]
+        if self._active_scene not in scenes:
+            self._active_scene = "全部"
+        cols = 4
+        for idx, sc in enumerate(scenes):
+            btn = QPushButton(sc)
+            btn.setObjectName("scenePill")
+            btn.setCheckable(True)
+            btn.setChecked(sc == self._active_scene)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _chk=False, s=sc: self._select_scene(s))
+            self._scene_buttons[sc] = btn
+            self.lib_scenes_grid.addWidget(btn, idx // cols, idx % cols)
+
+    def _select_scene(self, scene: str) -> None:
+        self._active_scene = scene
+        for sc, btn in self._scene_buttons.items():
+            btn.setChecked(sc == scene)
+        self._render_library_cards()
+
+    def _render_library_cards(self) -> None:
+        while self.lib_cards_layout.count() > 1:
+            it = self.lib_cards_layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+        self._lib_cards.clear()
+
+        query = self.lib_search.text() if hasattr(self, "lib_search") else ""
+        filtered = filter_builtin_prompts(self._builtin_prompts, scene=self._active_scene, query=query)
+        self.lib_count_lbl.setText(f"共 {len(filtered)} 条匹配（点击复制，含【】占位符可点右侧「润色」填写）")
+        for item in filtered:
+            card = SuggestionCard(item, self.lib_scroll_inner)
+            card.clicked.connect(lambda p, t=item.title: self._on_lib_card_clicked(t, p))
+            card.edit_requested.connect(self._load_into_optimizer)
+            self.lib_cards_layout.insertWidget(self.lib_cards_layout.count() - 1, card)
+            self._lib_cards.append(card)
+
+    def _on_lib_card_clicked(self, title: str, prompt: str) -> None:
+        self.copy_prompt.emit(prompt)
+        self.status_lbl.setText(f"✓ 已复制「{title}」，Ctrl+V 粘贴后替换【】占位符即可")
 
     def set_suggestions(self, summary: str, suggestions: list[PromptSuggestion]) -> None:
         self.summary_lbl.setText(f"✦ {summary}")
@@ -379,6 +549,7 @@ class BubblePopup(QWidget):
 
     def position_near_rect(self, pet_rect: QRect) -> None:
         """Place popup neatly above or beside the pet window, clamped to screen."""
+        self._last_pet_rect = QRect(pet_rect)
         self.adjustSize()
         screen = QGuiApplication.screenAt(pet_rect.center()) or QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)

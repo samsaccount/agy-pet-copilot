@@ -8,13 +8,16 @@ import time
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from app.config import APP_NAME, APP_VERSION, DEFAULT_HOST, DEFAULT_PORT
 from app.prompt_engine import (
     PromptSuggestion,
+    filter_builtin_prompts,
     generate_codex_suggestions,
     generate_local_suggestions,
+    list_prompt_scenes,
+    load_builtin_prompts,
     optimize_prompt_codex,
     optimize_prompt_local,
 )
@@ -30,6 +33,7 @@ class PetStateHub:
         self.work_state = "idle"
         self.context = TaskContext()
         self.summary, self.suggestions = generate_local_suggestions(self.context)
+        self.builtin_prompts = load_builtin_prompts()
         self.on_work_event: Callable[[str, str, list[PromptSuggestion], bool], None] | None = None
         self.on_show_request: Callable[[], None] | None = None
 
@@ -174,9 +178,24 @@ def create_http_server(
                 return {}
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path in {"/health", "/api/state"}:
                 self._send_json(200, hub.get_snapshot())
+            elif path == "/api/prompts":
+                qs = parse_qs(parsed.query)
+                scene = (qs.get("scene") or ["全部"])[0]
+                query = (qs.get("q") or [""])[0]
+                filtered = filter_builtin_prompts(hub.builtin_prompts, scene=scene, query=query)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "count": len(filtered),
+                        "scenes": list_prompt_scenes(hub.builtin_prompts),
+                        "prompts": [asdict(item) for item in filtered],
+                    },
+                )
             else:
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
