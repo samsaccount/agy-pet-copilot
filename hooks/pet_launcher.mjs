@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +6,113 @@ import path from "node:path";
 const DEFAULT_PORT = 19831;
 const SPAWN_DEBOUNCE_MS = 12_000;
 const MANUAL_EXIT_FALLBACK_COOLDOWN_MS = 20 * 60 * 1000;
+
+function isTruthyEnv(val) {
+  if (val === undefined || val === null) return false;
+  const s = String(val).trim().toLowerCase();
+  return Boolean(s && s !== "0" && s !== "false");
+}
+
+export function isDispatchedCliEnv(env = process.env) {
+  for (const key of [
+    "AGENT_CAST_ACTIVE",
+    "CODEX_THREAD_ID",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "AGY_HEADLESS",
+    "ANTIGRAVITY_HEADLESS",
+  ]) {
+    if (isTruthyEnv(env?.[key])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isProcessRunningWin32(imageName) {
+  if (process.platform !== "win32") return true;
+  try {
+    const out = execFileSync(
+      "tasklist",
+      ["/FI", `IMAGENAME eq ${imageName}`, "/FO", "CSV", "/NH"],
+      {
+        encoding: "utf8",
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    const escaped = String(imageName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^"${escaped}",`, "im").test(out || "");
+  } catch {
+    return false;
+  }
+}
+
+export function hasCliAncestorWin32(startPid = process.ppid) {
+  if (process.platform !== "win32") return false;
+  if (!isProcessRunningWin32("agy.exe")) return false;
+  const pidNum = Number(startPid);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) return false;
+  try {
+    const psCmd =
+      `$p = ${pidNum}; $seen = @{}; ` +
+      `for ($i = 0; $i -lt 8 -and $p -gt 0 -and -not $seen.ContainsKey($p); $i++) { ` +
+      `$seen[$p] = $true; ` +
+      `$proc = Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue; ` +
+      `if (-not $proc) { break }; ` +
+      `if ($proc.Name -match '^agy(\\.exe)?$') { 'CLI'; break }; ` +
+      `if ($proc.Name -match '^Antigravity(\\.exe)?$') { 'DESKTOP'; break }; ` +
+      `$p = [int]$proc.ParentProcessId ` +
+      `}`;
+    const out = execFileSync("powershell", ["-NoProfile", "-Command", psCmd], {
+      encoding: "utf8",
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return String(out || "").trim().toUpperCase() === "CLI";
+  } catch {
+    return false;
+  }
+}
+
+export function checkDesktopHost(options = {}) {
+  const env = options.env ?? process.env;
+  const force = Boolean(options.force);
+  const requireDesktopHost = options.requireDesktopHost ?? true;
+
+  if (force || isTruthyEnv(env?.AGY_PET_ALLOW_CLI_LAUNCH)) {
+    return { allowed: true, reason: force ? "ok" : "override" };
+  }
+  if (isDispatchedCliEnv(env)) {
+    return { allowed: false, reason: "dispatched_cli_env" };
+  }
+  if (isTruthyEnv(env?.CI)) {
+    return { allowed: false, reason: "ci_env" };
+  }
+  if (!requireDesktopHost) {
+    return { allowed: true, reason: "ok" };
+  }
+
+  const desktop =
+    options.desktopRunning !== undefined && options.desktopRunning !== null
+      ? Boolean(options.desktopRunning)
+      : isProcessRunningWin32("Antigravity.exe");
+  if (!desktop) {
+    return { allowed: false, reason: "antigravity_desktop_not_running" };
+  }
+
+  const fromCli =
+    options.cliAncestor !== undefined && options.cliAncestor !== null
+      ? Boolean(options.cliAncestor)
+      : hasCliAncestorWin32();
+  if (fromCli) {
+    return { allowed: false, reason: "cli_ancestor_agy" };
+  }
+
+  return { allowed: true, reason: "ok" };
+}
 
 function readJsonSafe(filePath) {
   try {
@@ -129,9 +236,21 @@ export function shouldAutoStart(appRoot, options = {}) {
   const force = Boolean(options.force);
   const lsAddr = String(options.lsAddr || "").trim();
   const nowMs = typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  const env = options.env ?? process.env;
 
-  if (!force && process.env.AGY_PET_AUTOSTART === "0") {
+  if (!force && env?.AGY_PET_AUTOSTART === "0") {
     return { allowed: false, reason: "env_disabled" };
+  }
+
+  const hostGate = checkDesktopHost({
+    env,
+    force,
+    requireDesktopHost: options.requireDesktopHost ?? true,
+    desktopRunning: options.desktopRunning ?? null,
+    cliAncestor: options.cliAncestor ?? null,
+  });
+  if (!hostGate.allowed) {
+    return hostGate;
   }
 
   const prefs = readJsonSafe(path.join(appRoot, "data", "prefs.json"));

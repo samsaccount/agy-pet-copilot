@@ -2,6 +2,11 @@
 
 All notable changes to **Agy Pet Copilot** are documented in this file.
 
+## [0.4.1] - 2026-12-15
+
+### Fixed
+- **Headless CLI / Subagent Auto-Start Isolation** (`hooks/pet_launcher.mjs`, `hooks/notify_pet.mjs`, `mcp/server.mjs`): Prevented headless `agy` CLI invocations and dispatched agent subprocesses (such as `agent-cast` / GPT / Codex calling `agy -p` when Antigravity Desktop GUI is closed) from spawning the floating desktop pet or hijacking active sessions via hooks. Auto-start now requires `Antigravity.exe` Desktop host to be running and rejects `AGENT_CAST_ACTIVE`, `CODEX_*`, `AGY_HEADLESS`, or `agy.exe` ancestor chains (overrideable with `AGY_PET_ALLOW_CLI_LAUNCH=1`).
+
 ## [0.4.0] - 2026-12-11
 
 ### Changed

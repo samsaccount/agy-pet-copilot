@@ -162,7 +162,7 @@ async function handleMessage(msg) {
           result: {
             protocolVersion: pv,
             capabilities: { tools: {} },
-            serverInfo: { name: "agy-pet-copilot", version: "0.3.0" },
+            serverInfo: { name: "agy-pet-copilot", version: "0.4.1" },
           },
         });
         break;

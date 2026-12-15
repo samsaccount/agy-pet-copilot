@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 APP_NAME = "tool-agy-pet-copilot"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("AGY_PET_PORT", "19831"))
 VALID_AI_BACKENDS = ("gemini", "codex", "local")

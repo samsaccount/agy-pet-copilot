@@ -1,7 +1,7 @@
 // Fail-open Antigravity lifecycle hook -> ensures desktop pet is running silently & forwards turn state.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensurePetRunning } from "./pet_launcher.mjs";
+import { ensurePetRunning, hasCliAncestorWin32, isDispatchedCliEnv } from "./pet_launcher.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -27,6 +27,14 @@ async function postHook(payload, timeoutMs) {
 }
 
 async function main() {
+  if (
+    process.env.AGY_PET_ALLOW_CLI_LAUNCH !== "1" &&
+    (isDispatchedCliEnv(process.env) || hasCliAncestorWin32())
+  ) {
+    process.stdout.write("{}\n");
+    return;
+  }
+
   let payload = {};
   try {
     const raw = await readStdin();

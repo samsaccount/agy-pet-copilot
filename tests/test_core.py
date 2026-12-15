@@ -630,28 +630,39 @@ class TestCorePipeline(unittest.TestCase):
             )
 
             script = (
-                f"import {{ shouldAutoStart, resolvePetRuntime }} from {json.dumps(launcher_url)};\n"
+                f"import {{ shouldAutoStart, checkDesktopHost, resolvePetRuntime }} from {json.dumps(launcher_url)};\n"
                 "import fs from 'node:fs';\n"
                 "import path from 'node:path';\n"
                 f"const appRoot = {json.dumps(str(app_root))};\n"
                 "const rt = resolvePetRuntime(appRoot);\n"
                 "if (!rt || !rt.pythonwExe) throw new Error('resolvePetRuntime failed');\n"
-                "const r0 = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
+                "const cleanEnv = {};\n"
+                "const r0 = shouldAutoStart(appRoot, { env: cleanEnv, requireDesktopHost: false, lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
                 "fs.writeFileSync(path.join(appRoot, 'data', 'prefs.json'), JSON.stringify({ auto_start: false }));\n"
-                "const rPref = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
+                "const rPref = shouldAutoStart(appRoot, { env: cleanEnv, requireDesktopHost: false, lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
                 "fs.writeFileSync(path.join(appRoot, 'data', 'prefs.json'), JSON.stringify({ auto_start: true }));\n"
                 "fs.writeFileSync(path.join(appRoot, 'data', 'autostart_state.json'), JSON.stringify({\n"
                 "  manualExit: true, manualExitAt: 90000, manualExitLsAddr: '127.0.0.1:1001', lastSpawnAt: 10000\n"
                 "}));\n"
-                "const rSame = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
-                "const rNewSession = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:2002', nowMs: 100000 });\n"
+                "const rSame = shouldAutoStart(appRoot, { env: cleanEnv, requireDesktopHost: false, lsAddr: '127.0.0.1:1001', nowMs: 100000 });\n"
+                "const rNewSession = shouldAutoStart(appRoot, { env: cleanEnv, requireDesktopHost: false, lsAddr: '127.0.0.1:2002', nowMs: 100000 });\n"
                 "fs.writeFileSync(path.join(appRoot, 'data', 'autostart_state.json'), JSON.stringify({\n"
                 "  manualExit: false, lastSpawnAt: 98000\n"
                 "}));\n"
-                "const rDebounce = shouldAutoStart(appRoot, { lsAddr: '127.0.0.1:2002', nowMs: 100000 });\n"
-                "console.log(JSON.stringify({ r0, rPref, rSame, rNewSession, rDebounce }));\n"
+                "const rDebounce = shouldAutoStart(appRoot, { env: cleanEnv, requireDesktopHost: false, lsAddr: '127.0.0.1:2002', nowMs: 100000 });\n"
+                "const hCast = checkDesktopHost({ env: { AGENT_CAST_ACTIVE: '1' }, desktopRunning: true, cliAncestor: false });\n"
+                "const hCodex = checkDesktopHost({ env: { CODEX_THREAD_ID: 't-123' }, desktopRunning: true, cliAncestor: false });\n"
+                "const hNoDesk = checkDesktopHost({ env: cleanEnv, desktopRunning: false, cliAncestor: false });\n"
+                "const hCliAnc = checkDesktopHost({ env: cleanEnv, desktopRunning: true, cliAncestor: true });\n"
+                "const hDeskOk = checkDesktopHost({ env: cleanEnv, desktopRunning: true, cliAncestor: false });\n"
+                "const hOverride = checkDesktopHost({ env: { AGENT_CAST_ACTIVE: '1', AGY_PET_ALLOW_CLI_LAUNCH: '1' }, desktopRunning: false, cliAncestor: true });\n"
+                "console.log(JSON.stringify({ r0, rPref, rSame, rNewSession, rDebounce, hCast, hCodex, hNoDesk, hCliAnc, hDeskOk, hOverride }));\n"
             )
-            env = {k: v for k, v in os.environ.items() if k != "AGY_PET_AUTOSTART"}
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"AGY_PET_AUTOSTART", "CI", "AGENT_CAST_ACTIVE", "CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX"}
+            }
             proc = subprocess.run(
                 ["node", "--input-type=module", "-e", script],
                 capture_output=True,
@@ -666,6 +677,12 @@ class TestCorePipeline(unittest.TestCase):
             self.assertEqual(res["rSame"]["reason"], "manual_exit_same_session")
             self.assertEqual(res["rNewSession"]["reason"], "ok")
             self.assertEqual(res["rDebounce"]["reason"], "debounced")
+            self.assertEqual(res["hCast"]["reason"], "dispatched_cli_env")
+            self.assertEqual(res["hCodex"]["reason"], "dispatched_cli_env")
+            self.assertEqual(res["hNoDesk"]["reason"], "antigravity_desktop_not_running")
+            self.assertEqual(res["hCliAnc"]["reason"], "cli_ancestor_agy")
+            self.assertEqual(res["hDeskOk"]["reason"], "ok")
+            self.assertEqual(res["hOverride"]["reason"], "override")
 
         # Verify stdio MCP server against a live HTTP server
         hub = PetStateHub()
@@ -715,6 +732,31 @@ class TestCorePipeline(unittest.TestCase):
             payload = json.loads(by_id[3]["result"]["content"][0]["text"])
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["activeConversationId"], "conv-mcp-test")
+
+            # Verify notify_pet.mjs ignores dispatched CLI / agent-cast sessions cleanly
+            hook_script = PROJECT_ROOT / "hooks" / "notify_pet.mjs"
+            env_cli = dict(os.environ, AGY_PET_PORT=str(port), AGENT_CAST_ACTIVE="1")
+            cli_payload = json.dumps(
+                {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "conversationId": "conv-cli-ignored",
+                    "lastUserInput": "headless agy cli call",
+                }
+            )
+            proc_cli = subprocess.run(
+                ["node", str(hook_script)],
+                input=cli_payload.encode("utf-8"),
+                capture_output=True,
+                env=env_cli,
+                timeout=5,
+            )
+            self.assertEqual(proc_cli.returncode, 0)
+            self.assertEqual(proc_cli.stdout.decode("utf-8").strip(), "{}")
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sessions", timeout=2) as r:
+                sess_after = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(sess_after["activeConversationId"], "conv-mcp-test")
+                self.assertEqual([s["convId"] for s in sess_after["sessions"]], ["conv-mcp-test"])
         finally:
             server.shutdown()
             server.server_close()
